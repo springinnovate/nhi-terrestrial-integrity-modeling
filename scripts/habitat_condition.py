@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
 import pickle
 from typing import TypedDict
@@ -70,6 +71,53 @@ def fit_response_model(
         ValueError: If scikit-learn cannot fit the supplied data or settings.
     """
 
+    _, model, _ = next(
+        fit_responses_on_shared_rows(
+            training_table,
+            (response_name,),
+            continuous_predictor_names,
+            categorical_predictor_name,
+            imputation_values,
+            validation_table=None,
+            spline_knot_count=spline_knot_count,
+            ridge_alpha=ridge_alpha,
+        )
+    )
+    return model
+
+
+def fit_responses_on_shared_rows(
+    training_table: pd.DataFrame,
+    response_names: tuple[str, ...],
+    continuous_predictor_names: tuple[str, ...],
+    categorical_predictor_name: str,
+    imputation_values: dict[str, float],
+    *,
+    validation_table: pd.DataFrame | None,
+    spline_knot_count: int,
+    ridge_alpha: float,
+) -> Iterator[tuple[str, FittedResponseModel, np.ndarray | None]]:
+    """Fit independent weighted regressions sharing one training and validation design.
+
+    Args:
+        training_table: Identical ordered reference rows, including positive
+            area weights and finite observations for every named response.
+        response_names: Responses to solve, in caller order.
+        continuous_predictor_names: Ordered columns represented by cubic splines.
+        categorical_predictor_name: Predictor represented by category indicators.
+        imputation_values: Predictor replacements learned only on these training rows.
+        validation_table: Identical ordered held-out predictor rows, or None for
+            final models that will predict other data later.
+        spline_knot_count: Number of knots per continuous predictor.
+        ridge_alpha: Regularization of each separate Ridge solver.
+
+    Yields:
+        A response name, its fitted model and optional held-out predictions.
+        Only the current group's design matrices are retained between yields.
+
+    Raises:
+        ValueError: If scikit-learn cannot fit or score the supplied data.
+    """
     predictor_names = (*continuous_predictor_names, categorical_predictor_name)
     imputed_predictors = training_table.loc[:, predictor_names].fillna(
         imputation_values
@@ -102,19 +150,34 @@ def fit_response_model(
     design_matrix = preprocessor.fit_transform(imputed_predictors)
     represented_areas = training_table["area_weight_m2"].to_numpy(dtype=np.float64)
     fitting_weights = represented_areas * len(training_table) / represented_areas.sum()
-    regressor = Ridge(alpha=ridge_alpha)
-    regressor.fit(
-        design_matrix,
-        training_table[response_name].to_numpy(dtype=np.float64),
-        sample_weight=fitting_weights,
-    )
-    return {
-        "continuous_predictor_names": continuous_predictor_names,
-        "categorical_predictor_name": categorical_predictor_name,
-        "imputation_values": imputation_values,
-        "preprocessor": preprocessor,
-        "regressor": regressor,
-    }
+    validation_design = None
+    for index, response_name in enumerate(response_names):
+        regressor = Ridge(alpha=ridge_alpha)
+        regressor.fit(
+            design_matrix,
+            training_table[response_name].to_numpy(dtype=np.float64),
+            sample_weight=fitting_weights,
+        )
+        if index + 1 == len(response_names):
+            # A singleton needs no training matrix while scoring held-out rows.
+            del design_matrix
+        model: FittedResponseModel = {
+            "continuous_predictor_names": continuous_predictor_names,
+            "categorical_predictor_name": categorical_predictor_name,
+            "imputation_values": imputation_values.copy(),
+            "preprocessor": (
+                deepcopy(preprocessor)
+                if validation_table is None and index
+                else preprocessor
+            ),
+            "regressor": regressor,
+        }
+        expected = None
+        if validation_table is not None:
+            if validation_design is None:
+                validation_design = _transform_predictors(model, validation_table)
+            expected = np.asarray(regressor.predict(validation_design))
+        yield response_name, model, expected
 
 
 def predict_expected_response(

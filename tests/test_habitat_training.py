@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stdout
-from dataclasses import fields, replace
+from dataclasses import fields
 import io
 import subprocess
 import sys
@@ -96,6 +96,109 @@ def _fitting_sample() -> tuple[pd.DataFrame, training.IntegrityConfiguration]:
 
 class HabitatTrainingTest(unittest.TestCase):
     """Exercise named layers, supervised fitting and dependency independence."""
+
+    def test_shares_each_fold_only_for_equal_ordered_training_rows(self) -> None:
+        """Reuse training and held-out predictors without pooling different response data."""
+        from sklearn.compose import ColumnTransformer
+
+        sample, configuration = _fitting_sample()
+        # The pair has identical training outside the first fold, but different
+        # validation rows there. A third response shares all rows with the first.
+        prepared = training.prepare_reference_condition_data(
+            sample,
+            configuration,
+            ("elevation_m", "wetness", "land_cover"),
+            "land_cover",
+        )
+        ready = prepared.table["usable_for_gam"] & prepared.table["reference_site"].eq(
+            1
+        )
+        first_fold = prepared.table.loc[ready, "spatial_fold"].iloc[0]
+        row = prepared.table.index[
+            ready & prepared.table["spatial_fold"].eq(first_fold)
+        ][-1]
+        sample["same_rows"] = 2.0 * sample["canopy_fraction"] + np.sin(
+            np.arange(len(sample))
+        )
+        sample["different_holdout"] = sample["same_rows"].copy()
+        sample.loc[row, "different_holdout"] = np.nan
+        names = ("canopy_fraction", "different_holdout", "same_rows")
+        args = dict(
+            predictor_names=("elevation_m", "wetness", "land_cover"),
+            categorical_predictor_name="land_cover",
+            covariance_shrinkage=0.1,
+        )
+        originals = {
+            name: training.fit_habitat_condition(
+                sample, configuration, response_names=(name,), **args
+            )
+            for name in names
+        }
+        with (
+            patch.object(
+                ColumnTransformer,
+                "fit_transform",
+                autospec=True,
+                side_effect=ColumnTransformer.fit_transform,
+            ) as fitted_designs,
+            patch.object(
+                ColumnTransformer,
+                "transform",
+                autospec=True,
+                side_effect=ColumnTransformer.transform,
+            ) as validation_designs,
+        ):
+            together = training.fit_habitat_condition(
+                sample, configuration, response_names=names, **args
+            )
+        self.assertEqual(tuple(together.responses), names)
+        for name in names:
+            got = together.responses[name]
+            expected = originals[name].responses[name]
+            for attr in ("coef_", "intercept_"):
+                np.testing.assert_array_equal(
+                    getattr(got.model["regressor"], attr),
+                    getattr(expected.model["regressor"], attr),
+                )
+            self.assertEqual(
+                got.model["imputation_values"], expected.model["imputation_values"]
+            )
+            pd.testing.assert_frame_equal(
+                got.training_table, expected.training_table, check_exact=True
+            )
+            pd.testing.assert_frame_equal(
+                got.fold_metrics, expected.fold_metrics, check_exact=True
+            )
+            self.assertEqual(got.overall_metrics, expected.overall_metrics)
+            for attr in (
+                "out_of_fold_expected",
+                "observed_minus_expected",
+                "standardized_departure",
+            ):
+                np.testing.assert_array_equal(
+                    getattr(got, attr), getattr(expected, attr)
+                )
+        departures = np.column_stack(
+            [originals[name].responses[name].standardized_departure for name in names]
+        )
+        complete = prepared.table["reference_site"].eq(1).to_numpy() & np.isfinite(
+            departures
+        ).all(axis=1)
+        expected_distribution = (
+            training.habitat_condition.fit_reference_departure_distribution(
+                departures[complete],
+                prepared.table.loc[complete, "area_weight_m2"].to_numpy(),
+                0.1,
+            )
+        )
+        for field in fields(expected_distribution):
+            np.testing.assert_array_equal(
+                getattr(together.reference_distribution, field.name),
+                getattr(expected_distribution, field.name),
+            )
+        # First fold: one group. Other folds and all-reference fit: two groups.
+        self.assertEqual(fitted_designs.call_count, 1 + 2 * configuration.fold_count)
+        self.assertEqual(validation_designs.call_count, 1 + 2 * (configuration.fold_count - 1))
 
     def test_fits_named_layers_and_reports_each_completed_fold(self) -> None:
         """Fit usable reference rows while predicting reference and background."""
@@ -327,13 +430,10 @@ class HabitatTrainingTest(unittest.TestCase):
 
     def test_rejects_nonpositive_or_nonfinite_validation_rmse(self) -> None:
         """Prevent undefined standardized residuals from reaching calibration."""
-        prepared, configuration = _prepare_sample()
-        sample, _ = _fitting_sample()
-        response = training.fit_response_with_spatial_validation(prepared, "canopy_fraction", configuration)
+        sample, configuration = _fitting_sample()
         for rmse in (0.0, np.nan):
-            invalid = replace(response, overall_metrics={**response.overall_metrics, "weighted_rmse": rmse})
             with self.subTest(rmse=rmse), patch.object(
-                training, "fit_response_with_spatial_validation", return_value=invalid,
+                training, "calculate_regression_metrics", return_value={"weighted_rmse": rmse},
             ), self.assertRaisesRegex(ValueError, "canopy_fraction.*RMSE"):
                 training.fit_habitat_condition(
                     sample, configuration,
