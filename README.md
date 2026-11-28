@@ -25,6 +25,10 @@ from nhi_terrestrial_integrity_modeling.habitat_training import IntegrityConfigu
 
 The [runner's callable contract](scripts/prepared_runner.py) describes its named
 raster bands, aligned EPSG:6933 inputs, AOI, preset settings and result files.
+The five output GeoTIFFs use one compression thread by default. When a run has two
+CPUs available, pass `output_compression_threads=2` to compress its TIFF tiles
+using two threads. This per-output option takes precedence over GDAL's global
+thread setting for these writers. Budget simultaneous jobs separately.
 The base installation contains the prepared-raster runner and its dependencies.
 The CLI workflows below run from this checkout with
 `python -m pip install -r requirements.txt`.

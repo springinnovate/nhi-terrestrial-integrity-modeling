@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -91,6 +92,7 @@ class PreparedRunnerTests(unittest.TestCase):
     def run_model(
         self, name: str, assessment: RasterBand | None = None,
         progress: Callable[[str, int, int], None] | None = None,
+        *, output_compression_threads: int | None = None,
     ) -> HabitatConditionRun:
         """Calculate this fixture into a new directory.
 
@@ -98,16 +100,22 @@ class PreparedRunnerTests(unittest.TestCase):
             name: Output directory name within the test directory.
             assessment: Optional mask limiting predictions.
             progress: Optional supervising callback.
+            output_compression_threads: Explicit writer budget, or None to test the default.
 
         Returns:
             Completed run and its output paths.
         """
+        compression = (
+            {} if output_compression_threads is None
+            else {"output_compression_threads": output_compression_threads}
+        )
         return run_habitat_condition(
             self.predictors, self.responses, self.reference_band, self.aoi,
             self.directory / name, self.configuration,
             categorical_predictor_name="category", samples_per_class_per_block=100,
             random_seed=17, tile_size_pixels=8, window_size_pixels=5,
             covariance_shrinkage=0.1, assessment_mask=assessment, progress=progress,
+            **compression,
         )
 
     def test_writes_similarity_and_diagnostics_with_both_mask_choices(self) -> None:
@@ -213,6 +221,61 @@ class PreparedRunnerTests(unittest.TestCase):
                     [("Predicting raster windows", count, 10) for count in range(11)],
                 )
 
+    def test_bounds_compression_for_all_five_complete_lossless_outputs(self) -> None:
+        """Respect each run's CPU budget and reopen equivalent masked, ordered TIFFs."""
+
+        results = []
+        for requested in (None, 2):
+            with (
+                rasterio.Env(GDAL_NUM_THREADS="4"),
+                patch.object(
+                    rasterio,
+                    "open",
+                    wraps=rasterio.open,
+                ) as opened,
+            ):
+                result = self.run_model(
+                    f"compression-{requested}",
+                    self.assessment_band,
+                    output_compression_threads=requested,
+                )
+            writers = [
+                call for call in opened.call_args_list if call.args[1:2] == ("w",)
+            ]
+            self.assertEqual(
+                [call.kwargs.get("NUM_THREADS") for call in writers],
+                [str(requested or 1)] * 5,
+            )
+            results.append(result)
+
+        for name in (
+            "reference_similarity",
+            "expected_reference",
+            "observed_minus_expected",
+            "standardized_deviation",
+            "inference_status",
+        ):
+            with (
+                rasterio.open(getattr(results[0], name)) as first,
+                rasterio.open(getattr(results[1], name)) as second,
+            ):
+                self.assertEqual(first.profile, second.profile)
+                self.assertEqual(first.descriptions, second.descriptions)
+                self.assertEqual(first.tags(), second.tags())
+                np.testing.assert_array_equal(first.read(), second.read())
+                np.testing.assert_array_equal(first.read_masks(), second.read_masks())
+
+        for unsupported in (0, 3):
+            with (
+                self.subTest(unsupported=unsupported),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "compression.*1 or 2",
+                ),
+            ):
+                self.run_model("unsupported", output_compression_threads=unsupported)
+            self.assertFalse((self.directory / "unsupported").exists())
+
     def test_cancellation_removes_partial_outputs_and_closes_files(self) -> None:
         """Cancel after writing, preserve unrelated files, and allow a fresh run."""
         marker = self.directory / "unrelated.txt"
@@ -232,9 +295,12 @@ class PreparedRunnerTests(unittest.TestCase):
             if phase == "Predicting raster windows" and completed == 1:
                 raise InterruptedError("cancel this run")
 
-        with self.assertRaisesRegex(InterruptedError, "cancel this run"):
-            self.run_model("cancelled", progress=cancel)
-        self.assertFalse((self.directory / "cancelled").exists())
+        for threads in (None, 2):
+            with self.subTest(threads=threads), self.assertRaisesRegex(InterruptedError, "cancel this run"):
+                self.run_model(
+                    "cancelled", progress=cancel, output_compression_threads=threads
+                )
+            self.assertFalse((self.directory / "cancelled").exists())
         self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
         with rasterio.open(self.data_path) as source:
             np.testing.assert_array_equal(source.read(), self.values)
