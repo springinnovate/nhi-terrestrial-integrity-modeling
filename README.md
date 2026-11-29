@@ -137,7 +137,7 @@ C_\rho &= (1-\rho)C+\rho\,\mathrm{diag}(C_{11},\ldots,C_{mm})
 where,
 
 - $R$ is the set of reference samples with held-out errors for every fitted response. $t$ indexes samples in that set, and $q_r$ is the share of their total represented area belonging to sample $r$.
-- $\mathbf{z}_r^{\mathrm{cv}}$ contains the standardized held-out errors $e^{\mathrm{cv}}_{rj}/s_j$ at $r$. $\boldsymbol{\mu}$ is their area-weighted mean vector.
+- $`\mathbf{z}_r^{\mathrm{cv}}`$ contains the standardized held-out errors $`e^{\mathrm{cv}}_{rj}/s_j`$ at $r$. $\boldsymbol{\mu}$ is their area-weighted mean vector.
 - $C$ is the area-weighted covariance matrix of those vectors. Its diagonal entries $C_{jj}$ give each response's error variance.
 - $C_\rho$ is the covariance matrix used to calculate distance. The shrinkage fraction $\rho$ (0.10 in Sabah) reduces the off-diagonal covariances and keeps the variances, which stabilizes the inverse.
 
