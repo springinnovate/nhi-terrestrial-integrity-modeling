@@ -81,8 +81,6 @@ pixel $r$, $w_r$ is the corresponding area weight normalized to have
 a mean of one within each fit, and $\lambda$ controls the strength
 of regularization.
 
-#### Characterize residuals within reference sites
-
 To characterize predictive performance while accounting for spatial
 dependence, we group reference pixels into spatial blocks and assign
 entire blocks to cross-validation folds. For each fold, models are
@@ -106,9 +104,7 @@ s_j = \sqrt{
 where $\hat{y}_{rj}^{\mathrm{cv}}$ is the prediction obtained from the
 model fitted without the fold containing pixel $r$.
 
-#### Predict ecological responses across the region
-
-Each response model is refitted using all its usable reference pixels
+Each response model is then refitted using all its usable reference pixels
 and applied to each eligible pixel across the region. Residuals are
 standardized using the cross-validated RMSE for each response:
 
@@ -127,17 +123,15 @@ This standardization expresses residuals in units of typical prediction
 error at reference sites, providing a common scale for interpreting
 residuals across responses.
 
-#### Characterize the reference residual distribution
-
 We calculate the mean and covariance of standardized cross-validated
 residuals to characterize their variability within reference sites,
 including which responses tend to be overpredicted or underpredicted
 together.
 
 Let $R$ be the set of reference pixels with cross-validated residuals
-for all $m$ responses, and let $\mathbf{z}_r^{\mathrm{cv}}$ be the
+for all $m$ responses, and let $`\mathbf{z}_r^{\mathrm{cv}}`$ be the
 corresponding standardized residual vector, with elements
-$e_{rj}^{\mathrm{cv}}/s_j$.
+$`e_{rj}^{\mathrm{cv}}/s_j`$.
 
 The normalized area weights, weighted mean, and weighted covariance are:
 
@@ -161,8 +155,6 @@ C_\rho = (1-\rho)C +
 
 The shrinkage parameter $\rho$ reduces the influence of estimated
 covariances while preserving individual response variances.
-
-#### Calculate Mahalanobis distance
 
 We calculate the Mahalanobis distance between the standardized residual
 vector at each pixel and the mean of the reference residual distribution:
@@ -210,9 +202,7 @@ Higher values indicate that the combination of residuals at a pixel
 is more typical of those observed at reference sites, given its
 local environmental conditions.
 
-#### Interpretation of similarity scores
-
-Similarity is a relative measure of ecological conditions rather than
+It's worth noting that similarity is a relative measure of ecological conditions rather than
 an absolute measure of ecosystem integrity. By construction,
 approximately half of the represented reference area will itself have
 cross-validated similarity scores below 0.5, assuming negligible ties
