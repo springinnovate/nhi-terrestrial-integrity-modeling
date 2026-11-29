@@ -2,22 +2,21 @@
 
 ## Where else do ecosystems follow the same ecological gradients as our reference sites?
 
-Reference sites can differ in tree cover, productivity and growing-season
-timing. To find ecologically similar places, we learn how those responses
-change with rainfall, soils and terrain at the reference sites. We then
-predict the vegetation we would expect elsewhere in the region.
+We use the reference sites to model how each ecological response varies with
+the environment. Elsewhere in the region, we use the local environmental
+predictors to estimate each response and compare the prediction with the
+observed value.
 
-Even at a reference site, observations can differ from predictions. We measure
-those errors at reference pixels held out of training to learn how large they
-usually are and which responses tend to miss together. Mahalanobis distance
-compares each new pixel's combination of errors with that reference pattern.
+At reference pixels left out of the fit, we subtract each prediction from
+the observed response. Mahalanobis distance measures how far a new pixel's
+errors lie from the mean of those reference errors, accounting for their
+spread and correlations. A smaller distance means greater similarity.
 
-### Ecological similarity in Sabah, Malaysian Borneo
+### Example of mapping ecological similarity in Sabah, Malaysian Borneo
 
-In EOLabs, open *Map ecosystem similarity to reference conditions* under
-*Choose a tool → Data tools*. The Sabah example uses Malaysia's Category Ia
-protected areas as reference sites and scores 237,189 pixels outside them
-using 2018 observations. [Open EOLabs](https://resilience.wwfus.science/) · [Run the model directly](#run-the-model-directly)
+We used Category Ia protected areas in Sabah as reference sites. The map
+shows similarity at 237,189 pixels outside those sites, based on 2018
+observations. [Map ecosystem similarity to reference conditions in EOLabs](https://resilience.wwfus.science/) · [Run the model directly](#run-the-model-directly)
 
 ![Map of Sabah. Dark outlines enclose the pale yellow reference sites, including Maliau Basin. An orange line bounds the study area. A and B mark two scored pixels outside the reference sites.](docs/images/sabah-annotated-map.jpg)
 
@@ -26,13 +25,14 @@ orange outline marks the area of interest (AOI). Outside the reference sites,
 scores rise from purple through green to bright yellow as the observed
 vegetation more closely matches the reference pattern for its environment.
 
-The circles in these EOLabs close-ups mark the same two pixels as A and B on
-the map. Each pixel covers 500 m × 500 m.
+The circles mark the 500 m pixels at A and B. A has the smaller Mahalanobis
+distance and therefore the higher similarity score. The percentiles weight
+each held-out reference pixel by the area it represents.
 
-| Area | Similarity | How the pixel compares with the reference sites |
-| --- | ---: | --- |
-| <img src="docs/images/sabah-pixel-a.png" width="132" alt="Close-up around A, beside a pale yellow reference polygon. The circle marks the scored pixel."><br>A · Southern Sabah | 0.749 | About 75% of the area represented by the reference samples had a larger Mahalanobis distance. The responses at A are close to expectation for its environment. |
-| <img src="docs/images/sabah-pixel-b.png" width="132" alt="Close-up around B, with the sampled pixel circled in a mostly purple area."><br>B · Western Sabah | 0.0034 | Only 0.34% of the represented reference area had a larger distance. The combination of responses at B is unusual for its environment. |
+| Area | Mahalanobis distance relative to reference pixels | Similarity score |
+| --- | --- | ---: |
+| <img src="docs/images/sabah-pixel-a.png" width="132" alt="Close-up around A, beside a pale yellow reference polygon. The circle marks the scored pixel."><br>A · Southern Sabah | Small distance, near the 25th percentile | 0.749 |
+| <img src="docs/images/sabah-pixel-b.png" width="132" alt="Close-up around B, with the sampled pixel circled in a mostly purple area."><br>B · Western Sabah | Large distance, above the 99th percentile | 0.0034 |
 
 <details>
 <summary>Sabah reference sites and EOLabs setup</summary>
@@ -49,19 +49,16 @@ the Sabah boundary. The map and close-ups use the CARTO basemap with
 
 ### How the model measures similarity
 
-#### Fit a model for each ecological response
-
-Each ecological response has one model fitted across the reference sites.
-Landform is a categorical predictor. Each landform class has its own offset,
-and the classes share the same fitted curves for rainfall, soil moisture and
-other continuous predictors. Topographic diversity is a continuous predictor.
+First we fit a model for each ecological response using the reference sites.
+Each model estimates one curve per continuous predictor and one coefficient
+per landform class. The curves are shared across landform classes.
 
 ```math
 (\hat b_j,\hat{\boldsymbol{\beta}}_j)
 = \underset{b,\,\boldsymbol{\beta}}{\arg\min}
 \left\{
 \sum_{r\in R_j} w_r
-  \left[y_{rj}-b-\boldsymbol{\phi}_j(\mathbf{x}_r,c_r)^\top\boldsymbol{\beta}\right]^2
+  \left[y_{rj}-b-\boldsymbol{\phi}_j(\mathbf{x}_r,c_r)\cdot\boldsymbol{\beta}\right]^2
 + \lambda\lVert\boldsymbol{\beta}\rVert_2^2
 \right\}
 ```
@@ -70,17 +67,16 @@ where,
 
 - $j$ identifies the response, $R_j$ is the set of usable reference samples for that response, and $y_{rj}$ is its observed value at reference pixel $r$.
 - $\mathbf{x}_r$ contains the continuous predictors at $r$, and $c_r$ is its landform class.
-- $\boldsymbol{\phi}_j$ builds a feature vector from cubic spline terms for each continuous predictor and one indicator per landform class seen in training. A pixel's class selects its offset.
-- $b$ is the intercept and $\boldsymbol{\beta}$ contains the spline and landform coefficients. The hats on $\hat b_j$ and $\hat{\boldsymbol{\beta}}_j$ mark the fitted values. The superscript $\top$ denotes the transpose used in the dot product.
+- $\boldsymbol{\phi}_j$ builds a feature vector from cubic spline terms for the continuous predictors and one indicator per landform class seen in training. Each indicator is 1 if the pixel belongs to that class and 0 otherwise.
+- $b$ is the intercept. $\boldsymbol{\beta}$ is the coefficient vector for response $j$, shared across landform classes. The dot product adds the coefficient for the matching class to the contribution from the continuous predictors. Hats mark fitted values.
 - $w_r$ is the area represented by pixel $r$, scaled so that weights average one in the fit.
 - $\arg\min$ selects the values that minimize the expression. $\lambda$ sets the strength of the ridge penalty, and $\lVert\boldsymbol{\beta}\rVert_2^2$ is the sum of squared coefficients.
 
 #### Measure prediction error at held-out reference sites
 
-The Sabah run divided the reference pixels into 50 km spatial blocks and
-assigned whole blocks to five folds. Each fold was held out in turn. This
-gives every usable reference pixel a prediction from a model trained outside
-its block.
+We group reference pixels into spatial blocks and assign whole blocks to
+folds. For each fold, we fit the models on the remaining folds and predict
+the responses in the held-out blocks.
 
 ```math
 e^{\mathrm{cv}}_{rj}=y_{rj}-\hat f_j^{(-k(r))}(\mathbf{x}_r,c_r),
@@ -95,10 +91,6 @@ where,
 - $e^{\mathrm{cv}}_{rj}$ is the observed value minus the held-out prediction. The superscript $\mathrm{cv}$ marks a value obtained by cross-validation.
 - $a_r$ is the area represented by reference sample $r$. $s_j$ is the area-weighted root mean squared error (RMSE) for response $j$ across all folds.
 
-For example, the held-out RMSE for tree cover in Sabah was 9.28 percentage
-points. Tree cover five points below its prediction would give a standardized
-error of about −0.54.
-
 #### Predict the responses across the region
 
 Refit each response model using all its usable reference samples, apply it to
@@ -106,7 +98,7 @@ each eligible pixel, and divide each prediction error by its held-out RMSE.
 
 ```math
 \begin{aligned}
-\hat f_j(\mathbf{x}_i,c_i) &= \hat b_j+\boldsymbol{\phi}_j(\mathbf{x}_i,c_i)^\top\hat{\boldsymbol{\beta}}_j \\
+\hat f_j(\mathbf{x}_i,c_i) &= \hat b_j+\boldsymbol{\phi}_j(\mathbf{x}_i,c_i)\cdot\hat{\boldsymbol{\beta}}_j \\
 \hat{\mathbf{y}}_i &= \big(\hat f_1(\mathbf{x}_i,c_i),\ldots,\hat f_m(\mathbf{x}_i,c_i)\big)^\top \\
 \mathbf{z}_i &= \mathrm{diag}(s_1,\ldots,s_m)^{-1}(\mathbf{y}_i-\hat{\mathbf{y}}_i)
 \end{aligned}
@@ -116,13 +108,13 @@ where,
 
 - $i$ is a pixel in the region, $\mathbf{x}_i$ and $c_i$ are its continuous predictors and landform class, and $\hat f_j$ is the final fitted model for response $j$.
 - $m$ is the number of fitted responses. $\mathbf{y}_i$ and $\hat{\mathbf{y}}_i$ are the vectors of observed and predicted responses in the same order.
-- $\mathrm{diag}(s_1,\ldots,s_m)$ places the RMSEs on the diagonal of a matrix. The superscript $-1$ denotes its inverse, so each entry of $\mathbf{z}_i$ is a signed prediction error in units of that response's RMSE.
+- $\mathrm{diag}(s_1,\ldots,s_m)$ is the diagonal matrix of RMSEs. Each entry of $\mathbf{z}_i$ is the observed value minus its prediction, divided by that response's RMSE.
 
 #### Compare the errors with the reference sites
 
-Some responses tend to miss together. For example, gross and net productivity
-may both fall below their predictions at the same reference sites. The model
-uses the held-out errors to estimate how the responses vary together.
+We calculate the mean and covariance of the standardized errors at the
+held-out reference pixels. The covariance captures which responses the model
+tends to overpredict or underpredict together.
 
 ```math
 \begin{aligned}
@@ -139,7 +131,7 @@ where,
 - $R$ is the set of reference samples with held-out errors for every fitted response. $t$ indexes samples in that set, and $q_r$ is the share of their total represented area belonging to sample $r$.
 - $`\mathbf{z}_r^{\mathrm{cv}}`$ contains the standardized held-out errors $`e^{\mathrm{cv}}_{rj}/s_j`$ at $r$. $\boldsymbol{\mu}$ is their area-weighted mean vector.
 - $C$ is the area-weighted covariance matrix of those vectors. Its diagonal entries $C_{jj}$ give each response's error variance.
-- $C_\rho$ is the covariance matrix used to calculate distance. The shrinkage fraction $\rho$ (0.10 in Sabah) reduces the off-diagonal covariances and keeps the variances, which stabilizes the inverse.
+- $C_\rho$ is the covariance matrix used to calculate distance. The shrinkage fraction $\rho$ moves the off-diagonal covariances toward zero while preserving each response's variance. This stabilizes the inverse.
 
 The Mahalanobis distance measures how far a pixel's errors lie from the
 reference mean, accounting for that covariance.
@@ -152,8 +144,9 @@ where,
 
 - $D_i$ is the distance for pixel $i$. Multiplication by the inverse covariance $C_\rho^{-1}$ gives less weight to combinations of errors that vary widely at reference sites.
 
-EOLabs converts this distance to a similarity score by comparing it with the
-distances measured at the held-out reference pixels.
+The EOLabs model ranks each pixel's distance against the held-out reference
+distances and reports similarity as one minus the departure percentile on a
+0–1 scale.
 
 ```math
 P_i=\sum_{r\in R}q_r\,\mathbf{1}\!\left[D_r^{\mathrm{cv}}\le D_i\right],
@@ -175,9 +168,8 @@ local evidence. [Model fitting and validation](scripts/habitat_training.py) · [
 
 ### Google Earth Engine datasets
 
-Predictors describe the environment at each pixel. Responses are the
-vegetation measurements the model predicts. The supplied configuration
-defines 20 candidate predictors and 18 candidate responses. Coverage varies
+The supplied Earth Engine configuration defines 20 candidate environmental
+predictors and 18 candidate responses that describe vegetation. Coverage varies
 by region. For example, gridMET drought covers the contiguous United States.
 [Dataset IDs and variable definitions](config/south_africa_reference_condition_analysis.toml) · [Earth Engine calculations](scripts/earth_engine_stack.py)
 
@@ -186,7 +178,7 @@ by region. For example, gridMET drought covers the contiguous United States.
 | Predictor | Temperature, precipitation, growing-season climate, rainfall variability and drought | [ERA5 daily][era5d], [ERA5 monthly][era5m], [MODIS growing-season dates][phenology], [gridMET drought][drought] |
 | Predictor | Burned months, variation in surface water and distance to streams | [VIIRS burned area (VNP64A1)][fire], [JRC monthly water history][water], [MERIT Hydro][hydro] |
 | Predictor | Soil organic carbon (5–15 cm), soil moisture (10–40 cm) and snow depth when present | [ISRIC SoilGrids][soil], [GLDAS Noah 2.1][gldas], [SMAP L4 (SPL4SMGP v8)][smap] |
-| Predictor | Landform class, topographic diversity and annual evapotranspiration | [ERGo SRTM landforms][srtm], [ERGo ALOS topographic diversity][alos], [MODIS evapotranspiration (MOD16A2GF)][et] |
+| Predictor | Landform class (categorical), topographic diversity (continuous) and annual evapotranspiration | [ERGo SRTM landforms][srtm], [ERGo ALOS topographic diversity][alos], [MODIS evapotranspiration (MOD16A2GF)][et] |
 | Response | Median and 95th-percentile vegetation greenness (NDVI) | [Landsat 8-day NDVI][landsat] |
 | Response | Green-up timing, length and number of growing seasons | [MODIS land cover dynamics (MCD12Q2)][phenology] |
 | Response | Short vegetation height, tree cover, non-tree vegetation cover and bare ground | [Global Pasture Watch short vegetation height][height], [MODIS vegetation continuous fields (MOD44B)][cover] |
@@ -220,10 +212,11 @@ by region. For example, gridMET drought covers the contiguous United States.
 ## Run the model directly
 
 EOLabs has this workflow built in for predefined regions, including the Sabah
-example above. You can also run the model from the command line for your own
-area of interest. The South Africa example below prepares the Earth Engine
-data and selects grassland reference sites. To supply your own reference sites
-with aligned predictor and response rasters, use the Python library.
+example above. For your own area of interest, you can run the model from the
+command line with the scripts included in this repository. The South Africa
+example below prepares the Earth Engine data and selects grassland reference
+sites. If you already have aligned predictor, response and reference rasters,
+you can pass them to the Python library.
 [Python library and inputs](#install-the-habitat-condition-library)
 
 ### Run the South Africa example
