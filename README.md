@@ -1,40 +1,19 @@
 # NHI Terrestrial Integrity Modeling
 
-## Where else in the region do we see the ecological patterns found at our reference sites?
-
-We choose reference sites that represent the ecological conditions we want
-to find elsewhere. At those sites we learn how each ecological measurement
-changes along environmental gradients, such as rainfall. For a new site,
-we use its local conditions to predict what we would measure there if it
-followed the same pattern. The difference between what we observe and what
-we predict is the model's error.
-
-How much of a difference matters? We set aside one group of reference
-locations at a time and use the others to predict its measurements. Suppose
-a growing season starts a week later than predicted at a new site. That
-would stand out if our predictions at the reference sites were usually
-within a day. It would matter less if a week's delay were common there.
-
-For each new site, Mahalanobis distance compares the whole set of prediction
-errors with the errors at the reference sites. It accounts for the size of
-each error and for patterns such as two measurements falling below their
-predictions together. The closer the match, the smaller the distance and
-the higher the similarity score.
+This model is meant to help identify areas that have similar ecological conditions as some predefined reference sites. To do this, we model how each predictor and response values change along environmental gradients, such as rainfalll, temperature, LAI, etc, even categorical landscape types. For sites outside of the reference areas, we use its local conditions to predict what we would measure there if it followed the same gradients as in the reference sites. We then use the difference between what we observe and what we predict as a rough measurement of how 'close' an area's ecological conditions are to its reference site. We use Mahalanobis distance to compare those differences with the prediction errors at reference locations we left out of training. It accounts for how large each error usually is at the reference sites and which errors tend to occur together. A smaller distance means a closer match to the reference sites.
 
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
 
-We used Category Ia protected areas in Sabah as reference sites. The map
-shows similarity at 237,189 pixels outside those sites, based on 2018
-observations. [Map ecosystem similarity to reference conditions in EOLabs](https://resilience.wwfus.science/) · [Run the model directly](#run-the-model-directly)
+In this example we arbitrarily choose some protected areas as our reference sites in Sabah. In practice these sites should be chosen based on well known classifications and expert opinion. [Map ecosystem similarity to reference conditions in EOLabs](https://resilience.wwfus.science/) · [Run the model directly](#run-the-model-directly)
 
 ![Map of Sabah. Dark outlines enclose the pale yellow reference sites, including Maliau Basin. An orange line bounds the study area. A and B mark two scored pixels outside the reference sites.](docs/images/sabah-annotated-map.jpg)
 
-The pale yellow polygons with dark outlines are the reference sites. The
-orange outline marks the area of interest (AOI). Outside the reference sites,
+The pale yellow polygons with dark outlines are the reference sites while the outer 
+orange outline marks the area of interest. Outside the reference sites,
 scores rise from purple through green to bright yellow as the observed
-vegetation more closely matches the reference pattern for its environment.
+ecological conditions more closely matches the reference pattern for its environment.
 
-The circles mark the 500 m pixels at A and B. A has the smaller Mahalanobis
+The annotations on the map mark the 500 m pixels at A and B. A has the smaller Mahalanobis
 distance and therefore the higher similarity score. The percentiles weight
 each held-out reference pixel by the area it represents.
 
