@@ -1,20 +1,27 @@
 # NHI Terrestrial Integrity Modeling
 
-This model helps to identify areas that have similar ecological conditions as some predefined reference sites. To do this, it models how predictor and response values change along environmental gradients, such as rainfall, temperature, LAI, etc, even categorical landscape types. For sites outside of the reference areas, we use local conditions to predict what we would measure there if it followed the same gradients as in the reference sites. We then use the difference between what we observe and what we predict as a rough measurement of how 'close' an area's ecological conditions are to its reference site.
+Where else in a region do we see the ecological conditions we would expect
+from the reference sites? We use the reference sites together to learn how
+each ecological response, such as leaf area index (LAI), varies with rainfall
+and temperature. The model also accounts for landform class. At each pixel
+outside the reference sites, we use that pixel's environmental conditions
+to predict each response, then compare the prediction with the observed
+value in the corresponding raster.
 
 To measure prediction errors at the reference sites, we hold out a group of
 spatial blocks and fit the model using reference pixels in the other blocks.
 At each held-out pixel, we use its local environmental conditions and landform
-to predict each response. We subtract that prediction from what we actually
-measured there. We repeat this for each group of blocks. We then use Mahalanobis distance
+to predict each response. We subtract the prediction from the observed raster
+value at that pixel. We repeat this for each group of blocks. We then use Mahalanobis distance
 to compare a new pixel's errors with these reference errors, accounting
 for how large each error usually is and which errors tend to occur together.
 
-Suppose that where we measured more leaf area than predicted at the reference
-sites, we usually found greener vegetation than predicted too. Now consider
-two new pixels with the same amount of extra leaf area. One is greener than
-predicted and the other is less green by the same amount. If we were to use ordinary error distance
-then each of these pixels would be 'tied' in terms of difference from predicted. However, Mahalanobis distance allows us to capture the direction of the error and would show that the less-green pixel has a larger error because extra leaf area rarely went with lower-than-predicted greenness at
+Suppose that at the reference sites, pixels with more leaf area than predicted
+are usually greener than predicted too. Now take two new pixels with the same
+amount of extra leaf area. One is greener than predicted and the other is less
+green by just as much. Their errors are the same size, so ordinary distance
+gives them a tie. The less-green pixel has a larger Mahalanobis distance
+because extra leaf area rarely went with lower-than-predicted greenness at
 the reference sites.
 
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
@@ -23,19 +30,19 @@ In this example we arbitrarily choose some protected areas as our reference site
 
 ![Map of Sabah. Dark outlines enclose the pale yellow reference sites, including Maliau Basin. An orange line bounds the study area. A and B mark two scored pixels outside the reference sites.](docs/images/sabah-annotated-map.jpg)
 
-The pale yellow polygons with dark outlines are the reference sites while the outer 
+The pale yellow polygons with dark outlines are the reference sites. The outer
 orange outline marks the area of interest. Outside the reference sites,
-scores rise from purple through green to bright yellow as the observed
-ecological conditions more closely matches the reference pattern for its environment.
+scores rise from purple through green to bright yellow. A higher score means
+the pixel's prediction errors are more typical of those at the reference sites.
 
-The annotations on the map mark the 500 m pixels at A and B. A has the smaller Mahalanobis
-distance and therefore the higher similarity score. The percentiles weight
-each held-out reference pixel by the area it represents.
+The map labels two 500 m pixels, A and B. The similarity score is the
+fraction of the area represented by held-out reference pixels with a larger
+Mahalanobis distance than the labeled pixel.
 
-| Area | Mahalanobis distance relative to reference pixels | Similarity score |
+| Area | What the score means | Similarity score |
 | --- | --- | ---: |
-| <img src="docs/images/sabah-pixel-a.png" width="132" alt="Close-up around A, beside a pale yellow reference polygon. The circle marks the scored pixel."><br>A · Southern Sabah | Small distance, near the 25th percentile | 0.749 |
-| <img src="docs/images/sabah-pixel-b.png" width="132" alt="Close-up around B, with the sampled pixel circled in a mostly purple area."><br>B · Western Sabah | Large distance, above the 99th percentile | 0.0034 |
+| <img src="docs/images/sabah-pixel-a.png" width="132" alt="Close-up around A, beside a pale yellow reference polygon. The circle marks the scored pixel."><br>A · Southern Sabah | About 75% of the represented reference area had a larger distance than A. | 0.749 |
+| <img src="docs/images/sabah-pixel-b.png" width="132" alt="Close-up around B, with the sampled pixel circled in a mostly purple area."><br>B · Western Sabah | Only 0.34% of the represented reference area had a larger distance than B. | 0.0034 |
 
 <details>
 <summary>Sabah reference sites and EOLabs setup</summary>
