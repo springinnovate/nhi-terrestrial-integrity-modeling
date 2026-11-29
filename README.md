@@ -98,7 +98,7 @@ responses into a vector, and scale the observed-minus-expected differences.
 \begin{aligned}
 \hat f_j(\mathbf{x}_i) &= \hat b_j+\boldsymbol{\phi}_j(\mathbf{x}_i)^\top\hat{\boldsymbol{\beta}}_j \\
 \hat{\mathbf y}_i &= \big(\hat f_1(\mathbf{x}_i),\ldots,\hat f_m(\mathbf{x}_i)\big)^\top \\
-\mathbf z_i &= \operatorname{diag}(s_1,\ldots,s_m)^{-1}(\mathbf y_i-\hat{\mathbf y}_i)
+\mathbf z_i &= \mathrm{diag}(s_1,\ldots,s_m)^{-1}(\mathbf y_i-\hat{\mathbf y}_i)
 \end{aligned}
 ```
 
@@ -113,7 +113,7 @@ direction of errors seen together at reference sites.
 \boldsymbol{\mu} &= \sum_r q_r\mathbf z_r^{\mathrm{cv}} \\
 C &= \sum_r q_r(\mathbf z_r^{\mathrm{cv}}-\boldsymbol{\mu})
                  (\mathbf z_r^{\mathrm{cv}}-\boldsymbol{\mu})^\top \\
-C_\rho &= (1-\rho)C+\rho\,\operatorname{diag}(C_{11},\ldots,C_{mm})
+C_\rho &= (1-\rho)C+\rho\,\mathrm{diag}(C_{11},\ldots,C_{mm})
 \end{aligned}
 ```
 
