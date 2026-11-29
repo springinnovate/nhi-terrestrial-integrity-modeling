@@ -1,28 +1,12 @@
 # NHI Terrestrial Integrity Modeling
 
-Where else in a region do we see the ecological conditions we would expect
-from the reference sites? We use the reference sites together to learn how
-each ecological response, such as leaf area index (LAI), varies with rainfall
-and temperature. The model also accounts for landform class. At each pixel
-outside the reference sites, we use that pixel's environmental conditions
-to predict each response, then compare the prediction with the observed
-value in the corresponding raster.
+This model identifies where ecological conditions across a region are consistent with those observed at reference sites within the same region, accounting for differences in the local environment. Ecological conditions can be characterized by any number of measurable variables. For example, we might consider how leaf area index (LAI) and vegetation greenness vary with rainfall, temperature, and landform.
 
-To measure prediction errors at the reference sites, we hold out a group of
-spatial blocks and fit the model using reference pixels in the other blocks.
-At each held-out pixel, we use its local environmental conditions and landform
-to predict each response. We subtract the prediction from the observed raster
-value at that pixel. We repeat this for each group of blocks. We then use Mahalanobis distance
-to compare a new pixel's errors with these reference errors, accounting
-for how large each error usually is and which errors tend to occur together.
+We first build models that describe the relationships between these ecological response variables and environmental predictors using data from reference sites. To characterize how well these models predict ecological conditions within reference sites, we divide the reference areas into spatial blocks and iteratively hold out groups of blocks from model fitting. For each held-out pixel, we use its local environmental conditions and landform to predict each response variable. We then subtract the predicted value from the observed value to calculate a residual. Repeating this process across all groups of blocks gives us a distribution of residuals that characterizes the magnitude and covariance of prediction errors within reference sites. We then use Mahalanobis distance to evaluate how closely the residuals at any new pixel resemble those observed within the reference sites. Mahalanobis distance helps us account for both the typical magnitude of residuals for each response variable and how residuals across different variables tend to vary together.
 
-Suppose that at the reference sites, pixels with more leaf area than predicted
-are usually greener than predicted too. Now take two new pixels with the same
-amount of extra leaf area. One is greener than predicted and the other is less
-green by just as much. Their errors are the same size, so ordinary distance
-gives them a tie. The less-green pixel has a larger Mahalanobis distance
-because extra leaf area rarely went with lower-than-predicted greenness at
-the reference sites.
+For example, suppose that within reference sites, pixels with higher-than-predicted leaf area also tend to have higher-than-predicted vegetation greenness. Now consider two new pixels with the same amount of higher-than-predicted leaf area. One is greener than predicted, while the other is less green than predicted by an equivalent amount. Although the magnitude of their residuals is identical, the second pixel has a larger Mahalanobis distance (assuming reference residuals are centered around zero) because its combination of residuals is less characteristic of the ecological conditions observed within reference sites.
+
+The resulting distance therefore reflects not simply how much ecological conditions deviate from expectations, but how unusual those deviations are relative to the patterns of ecological variability observed within reference sites. It is then not unreasonable to say areas with the lower deviation of ecological conditions from expected appear "similar" to those in the base reference areas.
 
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
 
