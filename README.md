@@ -42,6 +42,22 @@ Each model estimates one curve per continuous predictor and one coefficient
 per landform class. The curves are shared across landform classes.
 
 ```math
+\hat{y}_{ij} = \hat b_j
+  + \boldsymbol{\phi}_j(\mathbf{x}_i,c_i)\cdot\hat{\boldsymbol{\beta}}_j
+```
+
+where,
+
+- $`\hat{y}_{ij}`$ is the predicted value of response $j$ at pixel $i$.
+- $\mathbf{x}_i$ contains the continuous predictors at $i$, and $c_i$ is its landform class.
+- $\boldsymbol{\phi}_j$ builds a feature vector from cubic spline terms for the continuous predictors and one indicator per landform class seen in training. Each indicator is 1 if the pixel belongs to that class and 0 otherwise.
+- $`\hat b_j`$ is the fitted intercept and $`\hat{\boldsymbol{\beta}}_j`$ is the vector of fitted coefficients. The dot product adds the coefficient for the pixel's landform class to the contributions from its continuous predictors.
+
+To fit the model, we choose the intercept and coefficients that minimize the
+area-weighted sum of squared prediction errors at the reference pixels plus
+a ridge penalty on the coefficients.
+
+```math
 (\hat b_j,\hat{\boldsymbol{\beta}}_j)
 = \underset{b,\,\boldsymbol{\beta}}{\arg\min}
 \left\{
@@ -53,12 +69,10 @@ per landform class. The curves are shared across landform classes.
 
 where,
 
-- $j$ identifies the response, $R_j$ is the set of usable reference samples for that response, and $y_{rj}$ is its observed value at reference pixel $r$.
-- $\mathbf{x}_r$ contains the continuous predictors at $r$, and $c_r$ is its landform class.
-- $\boldsymbol{\phi}_j$ builds a feature vector from cubic spline terms for the continuous predictors and one indicator per landform class seen in training. Each indicator is 1 if the pixel belongs to that class and 0 otherwise.
-- $b$ is the intercept. $\boldsymbol{\beta}$ is the coefficient vector for response $j$, shared across landform classes. The dot product adds the coefficient for the matching class to the contribution from the continuous predictors. Hats mark fitted values.
+- $R_j$ is the set of usable reference samples for response $j$. At reference pixel $r$ in that set, $y_{rj}$ is the observed response, $\mathbf{x}_r$ contains the continuous predictors, and $c_r$ is the landform class.
 - $w_r$ is the area represented by pixel $r$, scaled so that weights average one in the fit.
-- $\arg\min$ selects the values that minimize the expression. $\lambda$ sets the strength of the ridge penalty, and $\lVert\boldsymbol{\beta}\rVert_2^2$ is the sum of squared coefficients.
+- $b$ and $\boldsymbol{\beta}$ are candidate values for the intercept and coefficients. $\arg\min$ returns the pair that gives the smallest total.
+- $\lambda$ sets the strength of the ridge penalty, and $\lVert\boldsymbol{\beta}\rVert_2^2$ is the sum of squared coefficients.
 
 #### Measure prediction error at held-out reference sites
 
@@ -87,15 +101,13 @@ each eligible pixel, and divide each prediction error by its held-out RMSE.
 
 ```math
 \begin{aligned}
-\hat f_j(\mathbf{x}_i,c_i) &= \hat b_j+\boldsymbol{\phi}_j(\mathbf{x}_i,c_i)\cdot\hat{\boldsymbol{\beta}}_j \\
-\hat{\mathbf{y}}_i &= \big(\hat f_1(\mathbf{x}_i,c_i),\ldots,\hat f_m(\mathbf{x}_i,c_i)\big)^\top \\
+\hat{\mathbf{y}}_i &= \big(\hat{y}_{i1},\ldots,\hat{y}_{im}\big)^\top \\
 \mathbf{z}_i &= \mathrm{diag}(s_1,\ldots,s_m)^{-1}(\mathbf{y}_i-\hat{\mathbf{y}}_i)
 \end{aligned}
 ```
 
 where,
 
-- $i$ is a pixel in the region, $\mathbf{x}_i$ and $c_i$ are its continuous predictors and landform class, and $\hat f_j$ is the final fitted model for response $j$.
 - $m$ is the number of fitted responses. $\mathbf{y}_i$ and $\hat{\mathbf{y}}_i$ are the vectors of observed and predicted responses in the same order.
 - $\mathrm{diag}(s_1,\ldots,s_m)$ is the diagonal matrix of RMSEs. Each entry of $\mathbf{z}_i$ is the observed value minus its prediction, divided by that response's RMSE.
 
