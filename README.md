@@ -43,129 +43,193 @@ the Sabah boundary. The map and close-ups use the CARTO basemap with
 
 ### How the model measures similarity
 
-First we fit a model for each ecological response using the reference sites.
-Each model estimates one curve per continuous predictor and one coefficient
-per landform class. The curves are shared across landform classes.
+We fit a separate model for each ecological response using data from the
+reference sites. Each model is additive, with a cubic spline for each
+continuous predictor and a categorical effect for landform. The spline
+functions are shared across landform classes.
 
 ```math
-\hat{y}_{ij} = \hat b_j
-  + \boldsymbol{\phi}_j(\mathbf{x}_i,c_i)\cdot\hat{\boldsymbol{\beta}}_j
+\hat{y}_{ij} = \hat{b}_j +
+\boldsymbol{\phi}_j(\mathbf{x}_i,c_i)^\top
+\hat{\boldsymbol{\beta}}_j
 ```
 
-where,
+where $\hat{y}_{ij}$ is the predicted value of response $j$ at pixel $i$,
+$\mathbf{x}_i$ is the vector of continuous predictors, and $c_i$ is the
+landform class. The feature vector $\boldsymbol{\phi}_j$ contains the
+spline basis terms and landform indicators, with fitted coefficients
+$\hat{\boldsymbol{\beta}}_j$ and intercept $\hat{b}_j$.
 
-- $`\hat{y}_{ij}`$ is the predicted value of response $j$ at pixel $i$.
-- $\mathbf{x}_i$ contains the continuous predictors at $i$, and $c_i$ is its landform class.
-- $\boldsymbol{\phi}_j$ builds a feature vector from cubic spline terms for the continuous predictors and one indicator per landform class seen in training. Each indicator is 1 if the pixel belongs to that class and 0 otherwise.
-- $`\hat b_j`$ is the fitted intercept and $`\hat{\boldsymbol{\beta}}_j`$ is the vector of fitted coefficients. The dot product adds the coefficient for the pixel's landform class to the contributions from its continuous predictors.
-
-To fit the model, we choose the intercept and coefficients that minimize the
-area-weighted sum of squared prediction errors at the reference pixels plus
-a ridge penalty on the coefficients.
+Models are fitted by minimizing the area-weighted sum of squared residuals
+with a ridge penalty on the coefficients:
 
 ```math
 (\hat b_j,\hat{\boldsymbol{\beta}}_j)
 = \underset{b,\,\boldsymbol{\beta}}{\arg\min}
 \left\{
 \sum_{r\in R_j} w_r
-  \left[y_{rj}-b-\boldsymbol{\phi}_j(\mathbf{x}_r,c_r)\cdot\boldsymbol{\beta}\right]^2
-+ \lambda\lVert\boldsymbol{\beta}\rVert_2^2
+\left[y_{rj}-b-
+\boldsymbol{\phi}_j(\mathbf{x}_r,c_r)^\top
+\boldsymbol{\beta}\right]^2
++\lambda\lVert\boldsymbol{\beta}\rVert_2^2
 \right\}
 ```
 
-where,
+where $R_j$ is the set of usable reference pixels for response $j$,
+$y_{rj}$ is the observed response, $a_r$ is the area represented by
+pixel $r$, $w_r$ is the corresponding area weight normalized to have
+a mean of one within each fit, and $\lambda$ controls the strength
+of regularization.
 
-- $R_j$ is the set of usable reference samples for response $j$. At reference pixel $r$ in that set, $y_{rj}$ is the observed response, $\mathbf{x}_r$ contains the continuous predictors, and $c_r$ is the landform class.
-- $w_r$ is the area represented by pixel $r$, scaled so that weights average one in the fit.
-- $b$ and $\boldsymbol{\beta}$ are candidate values for the intercept and coefficients. $\arg\min$ returns the pair that gives the smallest total.
-- $\lambda$ sets the strength of the ridge penalty, and $\lVert\boldsymbol{\beta}\rVert_2^2$ is the sum of squared coefficients.
+#### Characterize residuals within reference sites
 
-#### Measure prediction error at held-out reference sites
+To characterize predictive performance while accounting for spatial
+dependence, we group reference pixels into spatial blocks and assign
+entire blocks to cross-validation folds. For each fold, models are
+fitted on the remaining folds and used to predict responses in the
+held-out blocks.
 
-We group reference pixels into spatial blocks and assign whole blocks to
-folds. For each fold, we fit the models on the remaining folds and predict
-the responses in the held-out blocks.
+For each response, we calculate the cross-validated residuals and their
+area-weighted root mean squared error (RMSE):
 
 ```math
-e_{rj}^{\mathrm{cv}} = y_{rj} - \hat{y}_{rj}^{\mathrm{cv}},
-\qquad
-s_j=\sqrt{\frac{\sum_{r\in R_j}a_r(e_{rj}^{\mathrm{cv}})^2}
-                    {\sum_{r\in R_j}a_r}}
+e_{rj}^{\mathrm{cv}} = y_{rj} - \hat{y}_{rj}^{\mathrm{cv}}
 ```
 
-where,
+```math
+s_j = \sqrt{
+\frac{\sum_{r\in R_j}a_r(e_{rj}^{\mathrm{cv}})^2}
+{\sum_{r\in R_j}a_r}
+}
+```
 
-- $y_{rj}$ is the observed value of response $j$ at reference pixel $r$.
-- $`\hat{y}_{rj}^{\mathrm{cv}}`$ is the cross-validated prediction. We fit the model for response $j$ on reference samples outside the fold containing $r$, then apply it to the continuous predictors and landform class at $r$.
-- $`e_{rj}^{\mathrm{cv}}`$ is the held-out prediction error. It is positive when the observation is above the prediction and negative when it is below.
-- $a_r$ is the area represented by reference sample $r$. $s_j$ is the area-weighted root mean squared error (RMSE) for response $j$ across all folds.
+where $\hat{y}_{rj}^{\mathrm{cv}}$ is the prediction obtained from the
+model fitted without the fold containing pixel $r$.
 
-#### Predict the responses across the region
+#### Predict ecological responses across the region
 
-Refit each response model using all its usable reference samples, apply it to
-each eligible pixel, and divide each prediction error by its held-out RMSE.
+Each response model is refitted using all its usable reference pixels
+and applied to each eligible pixel across the region. Residuals are
+standardized using the cross-validated RMSE for each response:
+
+```math
+z_{ij} = \frac{y_{ij}-\hat{y}_{ij}}{s_j}
+```
+
+For $m$ ecological responses, the standardized residual vector at
+pixel $i$ is:
+
+```math
+\mathbf{z}_i = (z_{i1},\ldots,z_{im})^\top
+```
+
+This standardization expresses residuals in units of typical prediction
+error at reference sites, providing a common scale for interpreting
+residuals across responses.
+
+#### Characterize the reference residual distribution
+
+We calculate the mean and covariance of standardized cross-validated
+residuals to characterize their variability within reference sites,
+including which responses tend to be overpredicted or underpredicted
+together.
+
+Let $R$ be the set of reference pixels with cross-validated residuals
+for all $m$ responses, and let $\mathbf{z}_r^{\mathrm{cv}}$ be the
+corresponding standardized residual vector, with elements
+$e_{rj}^{\mathrm{cv}}/s_j$.
+
+The normalized area weights, weighted mean, and weighted covariance are:
 
 ```math
 \begin{aligned}
-\hat{\mathbf{y}}_i &= \big(\hat{y}_{i1},\ldots,\hat{y}_{im}\big)^\top \\
-\mathbf{z}_i &= \mathrm{diag}(s_1,\ldots,s_m)^{-1}(\mathbf{y}_i-\hat{\mathbf{y}}_i)
+q_r &= \frac{a_r}{\sum_{t\in R}a_t} \\[6pt]
+\boldsymbol{\mu} &= \sum_{r\in R}q_r\mathbf{z}_r^{\mathrm{cv}} \\[6pt]
+C &= \sum_{r\in R}q_r
+(\mathbf{z}_r^{\mathrm{cv}}-\boldsymbol{\mu})
+(\mathbf{z}_r^{\mathrm{cv}}-\boldsymbol{\mu})^\top
 \end{aligned}
 ```
 
-where,
-
-- $m$ is the number of fitted responses. $\mathbf{y}_i$ and $\hat{\mathbf{y}}_i$ are the vectors of observed and predicted responses in the same order.
-- $\mathrm{diag}(s_1,\ldots,s_m)$ is the diagonal matrix of RMSEs. Each entry of $\mathbf{z}_i$ is the observed value minus its prediction, divided by that response's RMSE.
-
-#### Compare the errors with the reference sites
-
-We calculate the mean and covariance of the standardized errors at the
-held-out reference pixels. The covariance captures which responses the model
-tends to overpredict or underpredict together.
+To improve the numerical stability of the covariance inverse, we
+apply shrinkage toward a diagonal covariance matrix:
 
 ```math
-\begin{aligned}
-q_r &= \frac{a_r}{\sum_{t\in R}a_t} \\
-\boldsymbol{\mu} &= \sum_{r\in R}q_r\mathbf{z}_r^{\mathrm{cv}} \\
-C &= \sum_{r\in R}q_r(\mathbf{z}_r^{\mathrm{cv}}-\boldsymbol{\mu})
-                     (\mathbf{z}_r^{\mathrm{cv}}-\boldsymbol{\mu})^\top \\
-C_\rho &= (1-\rho)C+\rho\,\mathrm{diag}(C_{11},\ldots,C_{mm})
-\end{aligned}
+C_\rho = (1-\rho)C +
+\rho\,\mathrm{diag}(C_{11},\ldots,C_{mm})
 ```
 
-where,
+The shrinkage parameter $\rho$ reduces the influence of estimated
+covariances while preserving individual response variances.
 
-- $R$ is the set of reference samples with held-out errors for every fitted response. $t$ indexes samples in that set, and $q_r$ is the share of their total represented area belonging to sample $r$.
-- $`\mathbf{z}_r^{\mathrm{cv}}`$ contains the standardized held-out errors $`e^{\mathrm{cv}}_{rj}/s_j`$ at $r$. $\boldsymbol{\mu}$ is their area-weighted mean vector.
-- $C$ is the area-weighted covariance matrix of those vectors. Its diagonal entries $C_{jj}$ give each response's error variance.
-- $C_\rho$ is the covariance matrix used to calculate distance. The shrinkage fraction $\rho$ moves the off-diagonal covariances toward zero while preserving each response's variance. This stabilizes the inverse.
+#### Calculate Mahalanobis distance
 
-The Mahalanobis distance measures how far a pixel's errors lie from the
-reference mean, accounting for that covariance.
+We calculate the Mahalanobis distance between the standardized residual
+vector at each pixel and the mean of the reference residual distribution:
 
 ```math
-D_i=\sqrt{(\mathbf{z}_i-\boldsymbol{\mu})^\top C_\rho^{-1}(\mathbf{z}_i-\boldsymbol{\mu})}
+D_i = \sqrt{
+(\mathbf{z}_i-\boldsymbol{\mu})^\top
+C_\rho^{-1}
+(\mathbf{z}_i-\boldsymbol{\mu})
+}
 ```
 
-where,
+This distance accounts for both the magnitude of residuals and the
+extent to which their combination is characteristic of reference sites.
 
-- $D_i$ is the distance for pixel $i$. Multiplication by the inverse covariance $C_\rho^{-1}$ gives less weight to combinations of errors that vary widely at reference sites.
+Although residuals are standardized by their cross-validated RMSE,
+this standardization does not affect the resulting Mahalanobis distance
+for a fixed $\rho$. Mahalanobis distance is invariant to rescaling
+individual responses when the covariance matrix and its diagonal
+shrinkage target are rescaled accordingly. The covariance matrix
+itself accounts for differences in the magnitude and units of
+residuals across responses.
 
-The EOLabs model ranks each pixel's distance against the held-out reference
-distances and reports similarity as one minus the departure percentile on a
-0–1 scale.
+#### Measure relative ecological similarity
+
+To express distance as a relative measure of ecological similarity,
+we compare each pixel's distance with the empirical distribution of
+cross-validated reference distances:
 
 ```math
-P_i=\sum_{r\in R}q_r\,\mathbf{1}\!\left[D_r^{\mathrm{cv}}\le D_i\right],
-\qquad S_i=1-P_i
+P_i = \sum_{r\in R}q_r\,\mathbf{1}
+\left[D_r^{\mathrm{cv}}\leq D_i\right]
 ```
 
-where,
+```math
+S_i = 1-P_i
+```
 
-- $D_r^{\mathrm{cv}}$ is the reference distance calculated from $\mathbf{z}_r^{\mathrm{cv}}$ in place of $\mathbf{z}_i$.
-- $\mathbf{1}[\cdot]$ is one when the condition in brackets holds and zero otherwise.
-- $P_i$ is the departure percentile, expressed as the fraction of represented reference area with distance less than or equal to $D_i$.
-- $S_i$ is the reference similarity shown on the map. It is the fraction of represented reference area with a larger distance than pixel $i$.
+where $D_r^{\mathrm{cv}}$ is calculated using the standardized
+cross-validated residual vector at reference pixel $r$.
+
+The resulting similarity score $S_i$ represents the proportion of
+reference area with a greater Mahalanobis distance than pixel $i$.
+Higher values indicate that the combination of residuals at a pixel
+is more typical of those observed at reference sites, given its
+local environmental conditions.
+
+#### Interpretation of similarity scores
+
+Similarity is a relative measure of ecological conditions rather than
+an absolute measure of ecosystem integrity. By construction,
+approximately half of the represented reference area will itself have
+cross-validated similarity scores below 0.5, assuming negligible ties
+and sufficiently small individual area weights.
+
+A similarity score of 0.3, for example, means that 30% of the reference
+area exhibits a more unusual combination of residuals than the pixel
+being evaluated. It does not mean that the pixel retains 30% of its
+expected ecological condition.
+
+Low similarity indicates that ecological conditions are atypical
+relative to the reference sites, but does not necessarily indicate
+ecological degradation. Differences may also reflect natural
+variability not adequately represented by the reference sites or
+environmental predictors. The ecological interpretation of similarity
+therefore depends on the selection of reference sites, response
+variables, and environmental predictors.
 
 The model scores pixels outside the reference sites that have sufficient
 predictor coverage and observations for every fitted response. To interpret
