@@ -1,21 +1,20 @@
 # NHI Terrestrial Integrity Modeling
 
-This model is meant to help identify areas that have similar ecological conditions as some predefined reference sites. To do this, we model how each predictor and response values change along environmental gradients, such as rainfall, temperature, LAI, etc, even categorical landscape types. For sites outside of the reference areas, we use its local conditions to predict what we would measure there if it followed the same gradients as in the reference sites. We then use the difference between what we observe and what we predict as a rough measurement of how 'close' an area's ecological conditions are to its reference site.
+This model helps to identify areas that have similar ecological conditions as some predefined reference sites. To do this, it models how predictor and response values change along environmental gradients, such as rainfall, temperature, LAI, etc, even categorical landscape types. For sites outside of the reference areas, we use local conditions to predict what we would measure there if it followed the same gradients as in the reference sites. We then use the difference between what we observe and what we predict as a rough measurement of how 'close' an area's ecological conditions are to its reference site.
 
 To measure prediction errors at the reference sites, we hold out a group of
 spatial blocks and fit the model using reference pixels in the other blocks.
 At each held-out pixel, we use its local environmental conditions and landform
 to predict each response. We subtract that prediction from what we actually
-measured there. We repeat this for each group of blocks. Mahalanobis distance
-then compares a new pixel's errors with these reference errors, accounting
+measured there. We repeat this for each group of blocks. We then use Mahalanobis distance
+to compare a new pixel's errors with these reference errors, accounting
 for how large each error usually is and which errors tend to occur together.
 
 Suppose that where we measured more leaf area than predicted at the reference
 sites, we usually found greener vegetation than predicted too. Now consider
 two new pixels with the same amount of extra leaf area. One is greener than
-predicted and the other is less green by the same amount. Ordinary distance
-gives the pixels a tie. The less-green pixel has a larger Mahalanobis distance
-because extra leaf area rarely went with lower-than-predicted greenness at
+predicted and the other is less green by the same amount. If we were to use ordinary error distance
+then each of these pixels would be 'tied' in terms of difference from predicted. However, Mahalanobis distance allows us to capture the direction of the error and would show that the less-green pixel has a larger error because extra leaf area rarely went with lower-than-predicted greenness at
 the reference sites.
 
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
