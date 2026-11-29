@@ -2,7 +2,7 @@
 
 This model identifies where ecological conditions across a region are consistent with those observed at reference sites within the same region, accounting for differences in the local environment. Ecological conditions can be characterized by any number of measurable variables. For example, we might consider how leaf area index (LAI) and vegetation greenness vary with rainfall, temperature, and landform.
 
-We first build models that describe the relationships between these ecological response variables and environmental predictors using data from reference sites. To characterize how well these models predict ecological conditions within reference sites, we divide the reference areas into spatial blocks and iteratively hold out groups of blocks from model fitting. For each held-out pixel, we use its local environmental conditions and landform to predict each response variable. We then subtract the predicted value from the observed value to calculate a residual. Repeating this process across all groups of blocks gives us a distribution of residuals that characterizes the magnitude and covariance of prediction errors within reference sites. We then use Mahalanobis distance to evaluate how closely the residuals at any new pixel resemble those observed within the reference sites. Mahalanobis distance helps us account for both the typical magnitude of residuals for each response variable and how residuals across different variables tend to vary together.
+We first build models that describe the relationships between these ecological response variables and environmental predictors using data from reference sites. To characterize how well these models predict ecological conditions within reference sites, we divide the reference areas into spatial blocks and iteratively hold out groups of blocks from model fitting. For each held-out pixel, we use its local environmental conditions, including landform when selected, to predict each response variable. We then subtract the predicted value from the observed value to calculate a residual. Repeating this process across all groups of blocks gives us a distribution of residuals that characterizes the magnitude and covariance of prediction errors within reference sites. We then use Mahalanobis distance to evaluate how closely the residuals at any new pixel resemble those observed within the reference sites. Mahalanobis distance helps us account for both the typical magnitude of residuals for each response variable and how residuals across different variables tend to vary together.
 
 For example, suppose that within reference sites, pixels with higher-than-predicted leaf area also tend to have higher-than-predicted vegetation greenness. Now consider two new pixels with the same amount of higher-than-predicted leaf area. One is greener than predicted, while the other is less green than predicted by an equivalent amount. Although the magnitude of their residuals is identical, the second pixel has a larger Mahalanobis distance (assuming reference residuals are centered around zero) because its combination of residuals is less characteristic of the ecological conditions observed within reference sites.
 
@@ -45,8 +45,8 @@ the Sabah boundary. The map and close-ups use the CARTO basemap with
 
 We fit a separate model for each ecological response using data from the
 reference sites. Each model is additive, with a cubic spline for each
-continuous predictor and a categorical effect for landform. The spline
-functions are shared across landform classes.
+continuous predictor. When landform is included, the spline functions are
+shared across classes and each class has its own offset.
 
 ```math
 \hat{y}_{ij} = \hat{b}_j +
@@ -57,7 +57,7 @@ functions are shared across landform classes.
 where $\hat{y}_{ij}$ is the predicted value of response $j$ at pixel $i$,
 $\mathbf{x}_i$ is the vector of continuous predictors, and $c_i$ is the
 landform class. The feature vector $\boldsymbol{\phi}_j$ contains the
-spline basis terms and landform indicators, with fitted coefficients
+spline basis terms and any selected landform indicators, with fitted coefficients
 $\hat{\boldsymbol{\beta}}_j$ and intercept $\hat{b}_j$.
 
 Models are fitted by minimizing the area-weighted sum of squared residuals
@@ -333,8 +333,9 @@ from nhi_terrestrial_integrity_modeling.habitat_training import IntegrityConfigu
 
 Pass `run_habitat_condition` named predictor and response bands on the same
 EPSG:6933 grid, a binary reference band (1 marks reference sites), a polygonal
-AOI in that CRS, the fitting settings and a new output directory. Include one
-categorical predictor and identify it by name. An optional assessment mask
+AOI in that CRS, the fitting settings and a new output directory. If a predictor
+is categorical, pass its name as `categorical_predictor_name`. Omit that argument
+for continuous-only models. An optional assessment mask
 limits which pixels get predictions. The result includes paths to the
 similarity, expected-response, raw-deviation, standardized-deviation and status
 GeoTIFFs. [Parameters and return values](scripts/prepared_runner.py) · [Runnable examples](tests/test_prepared_runner.py)
@@ -564,7 +565,7 @@ response-band aliases such as `["d02", "d03", "d11"]` to fit a smaller candidate
 set; an empty list selects every configured response.
 
 Each response uses additive ridge regression. Continuous predictors enter as
-cubic splines, and the landform class supplies a class-specific offset. For the
+cubic splines. When landform is included, each class has its own offset. For the
 South Africa example, each group of 4 × 4 sampling blocks (25 km each) forms a
 100 km validation block. Blocks are assigned to five folds. Each model trains
 on reference samples in four folds and predicts the usable pixels in the fifth.
