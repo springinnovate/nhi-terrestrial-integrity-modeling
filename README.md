@@ -2,14 +2,21 @@
 
 This model is meant to help identify areas that have similar ecological conditions as some predefined reference sites. To do this, we model how each predictor and response values change along environmental gradients, such as rainfall, temperature, LAI, etc, even categorical landscape types. For sites outside of the reference areas, we use its local conditions to predict what we would measure there if it followed the same gradients as in the reference sites. We then use the difference between what we observe and what we predict as a rough measurement of how 'close' an area's ecological conditions are to its reference site.
 
-We use Mahalanobis distance to compare those differences with the prediction
-errors at reference locations we left out of training. It accounts for how
-large each error usually is at the reference sites and which errors tend to
-occur together. Suppose leaf area and greenness errors tend to rise and fall
-together. In standard deviations from their reference averages, error pairs
-of (+1, +1) and (+1, −1) have the same ordinary straight-line distance.
-The first pair follows the reference pattern, so that pixel has a smaller
-Mahalanobis distance and is a closer match to the reference sites.
+To measure prediction errors at the reference sites, we hold out a group of
+spatial blocks and fit the model using reference pixels in the other blocks.
+At each held-out pixel, we use its local environmental conditions and landform
+to predict each response. We subtract that prediction from what we actually
+measured there. We repeat this for each group of blocks. Mahalanobis distance
+then compares a new pixel's errors with these reference errors, accounting
+for how large each error usually is and which errors tend to occur together.
+
+Suppose that where we measured more leaf area than predicted at the reference
+sites, we usually found greener vegetation than predicted too. Now consider
+two new pixels with the same amount of extra leaf area. One is greener than
+predicted and the other is less green by the same amount. Ordinary distance
+gives the pixels a tie. The less-green pixel has a larger Mahalanobis distance
+because extra leaf area rarely went with lower-than-predicted greenness at
+the reference sites.
 
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
 
