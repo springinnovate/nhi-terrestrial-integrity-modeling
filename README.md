@@ -1,16 +1,25 @@
 # NHI Terrestrial Integrity Modeling
 
-## Where else do ecosystems follow the same ecological gradients as our reference sites?
+## Where else in the region do we see the ecological patterns found at our reference sites?
 
-We use the reference sites to model how each ecological response varies with
-the environment. Elsewhere in the region, we use the local environmental
-predictors to estimate each response and compare the prediction with the
-observed value.
+We choose reference sites that represent the ecological conditions we want
+to find elsewhere. At those sites we learn how each ecological measurement
+changes along environmental gradients, such as rainfall. For a new site,
+we use its local conditions to predict what we would measure there if it
+followed the same pattern. The difference between what we observe and what
+we predict is the model's error.
 
-At reference pixels left out of the fit, we subtract each prediction from
-the observed response. Mahalanobis distance measures how far a new pixel's
-errors lie from the mean of those reference errors, accounting for their
-spread and correlations. A smaller distance means greater similarity.
+How much of a difference matters? We set aside one group of reference
+locations at a time and use the others to predict its measurements. Suppose
+a growing season starts a week later than predicted at a new site. That
+would stand out if our predictions at the reference sites were usually
+within a day. It would matter less if a week's delay were common there.
+
+For each new site, Mahalanobis distance compares the whole set of prediction
+errors with the errors at the reference sites. It accounts for the size of
+each error and for patterns such as two measurements falling below their
+predictions together. The closer the match, the smaller the distance and
+the higher the similarity score.
 
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
 
