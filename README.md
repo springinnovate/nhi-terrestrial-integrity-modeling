@@ -67,16 +67,17 @@ folds. For each fold, we fit the models on the remaining folds and predict
 the responses in the held-out blocks.
 
 ```math
-e^{\mathrm{cv}}_{rj}=y_{rj}-\hat f_j^{(-k(r))}(\mathbf{x}_r,c_r),
+e_{rj}^{\mathrm{cv}} = y_{rj} - \hat{y}_{rj}^{\mathrm{cv}},
 \qquad
-s_j=\sqrt{\frac{\sum_{r\in R_j}a_r(e^{\mathrm{cv}}_{rj})^2}
+s_j=\sqrt{\frac{\sum_{r\in R_j}a_r(e_{rj}^{\mathrm{cv}})^2}
                     {\sum_{r\in R_j}a_r}}
 ```
 
 where,
 
-- $k(r)$ is the fold containing $r$, and $\hat f_j^{(-k(r))}$ is the response model trained with that fold held out.
-- $e^{\mathrm{cv}}_{rj}$ is the observed value minus the held-out prediction. The superscript $\mathrm{cv}$ marks a value obtained by cross-validation.
+- $y_{rj}$ is the observed value of response $j$ at reference pixel $r$.
+- $`\hat{y}_{rj}^{\mathrm{cv}}`$ is the cross-validated prediction. We fit the model for response $j$ on reference samples outside the fold containing $r$, then apply it to the continuous predictors and landform class at $r$.
+- $`e_{rj}^{\mathrm{cv}}`$ is the held-out prediction error. It is positive when the observation is above the prediction and negative when it is below.
 - $a_r$ is the area represented by reference sample $r$. $s_j$ is the area-weighted root mean squared error (RMSE) for response $j$ across all folds.
 
 #### Predict the responses across the region
