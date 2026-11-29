@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -704,149 +704,127 @@ def fit_response_with_spatial_validation(
         ValueError: If the numerical library cannot fit the supplied data.
     """
 
-    usable_row_mask = prepared_data.table["usable_for_gam"]
-    reference_row_mask = prepared_data.table["reference_site"].eq(1)
-    fold_metric_records = []
-    finite_response_row_mask = np.isfinite(
-        pd.to_numeric(
-            prepared_data.table[response_name],
-            errors="coerce",
+    _, response = next(
+        _fit_validated_responses(
+            prepared_data,
+            (response_name,),
+            configuration,
+            on_fold_complete,
         )
     )
-    out_of_fold_expected_values = np.full(
-        len(prepared_data.table),
-        np.nan,
-        dtype=np.float64,
-    )
-    for spatial_fold in range(1, configuration.fold_count + 1):
-        training_row_mask = (
-            usable_row_mask
-            & reference_row_mask
-            & finite_response_row_mask
-            & prepared_data.table["spatial_fold"].ne(spatial_fold)
-        )
-        validation_reference_row_mask = (
-            usable_row_mask
-            & reference_row_mask
-            & finite_response_row_mask
-            & prepared_data.table["spatial_fold"].eq(spatial_fold)
-        )
-        assessment_row_mask = usable_row_mask & prepared_data.table[
-            "spatial_fold"
-        ].eq(
-            spatial_fold,
-        )
-        training_table = prepared_data.table.loc[training_row_mask]
-        imputation_values = calculate_imputation_values(
-            training_table,
-            prepared_data.continuous_predictor_names,
-            prepared_data.categorical_predictor_name,
-        )
-        fitted_model = habitat_condition.fit_response_model(
-            training_table,
-            response_name,
-            prepared_data.continuous_predictor_names,
-            prepared_data.categorical_predictor_name,
-            imputation_values,
-            spline_knot_count=configuration.spline_knot_count,
-            ridge_alpha=configuration.ridge_alpha,
-        )
-        fold_expected_values = habitat_condition.predict_expected_response(
-            fitted_model,
-            prepared_data.table.loc[assessment_row_mask],
-        )
-        out_of_fold_expected_values[assessment_row_mask.to_numpy()] = (
-            fold_expected_values
-        )
-        validation_table = prepared_data.table.loc[
-            validation_reference_row_mask
-        ]
-        validation_expected_values = out_of_fold_expected_values[
-            validation_reference_row_mask.to_numpy()
-        ]
-        fold_metrics = calculate_regression_metrics(
-            validation_table[response_name].to_numpy(dtype=np.float64),
-            validation_expected_values,
-            validation_table["area_weight_m2"].to_numpy(dtype=np.float64),
-        )
-        fold_metric_records.append(
-            {
-                "spatial_fold": spatial_fold,
-                "training_reference_rows": int(
-                    np.count_nonzero(training_row_mask)
-                ),
-                "validation_reference_rows": int(
-                    np.count_nonzero(validation_reference_row_mask)
-                ),
-                "validation_reference_area_m2": float(
-                    validation_table["area_weight_m2"].sum()
-                ),
-                **fold_metrics,
-            }
-        )
-        if on_fold_complete is not None:
-            on_fold_complete()
+    return response
 
-    observed_values = pd.to_numeric(
-        prepared_data.table[response_name],
-        errors="coerce",
-    ).to_numpy(
-        dtype=np.float64,
-    )
-    observed_minus_expected_values = (
-        observed_values - out_of_fold_expected_values
-    )
-    reference_validation_row_mask = (
-        usable_row_mask.to_numpy()
-        & reference_row_mask.to_numpy()
-        & np.isfinite(observed_values)
-    )
-    overall_metrics = calculate_regression_metrics(
-        observed_values[reference_validation_row_mask],
-        out_of_fold_expected_values[reference_validation_row_mask],
-        prepared_data.table.loc[
-            reference_validation_row_mask,
-            "area_weight_m2",
-        ].to_numpy(
-            dtype=np.float64,
-        ),
-    )
-    out_of_fold_reference_rmse = overall_metrics["weighted_rmse"]
-    standardized_departure = (
-        observed_minus_expected_values / out_of_fold_reference_rmse
-        if out_of_fold_reference_rmse > 0
-        else np.full_like(observed_minus_expected_values, np.nan)
-    )
 
-    final_training_row_mask = (
-        usable_row_mask & reference_row_mask & finite_response_row_mask
-    )
-    final_training_table = prepared_data.table.loc[
-        final_training_row_mask
-    ]
-    final_imputation_values = calculate_imputation_values(
-        final_training_table,
-        prepared_data.continuous_predictor_names,
-        prepared_data.categorical_predictor_name,
-    )
-    final_model = habitat_condition.fit_response_model(
-        final_training_table,
-        response_name,
-        prepared_data.continuous_predictor_names,
-        prepared_data.categorical_predictor_name,
-        final_imputation_values,
-        spline_knot_count=configuration.spline_knot_count,
-        ridge_alpha=configuration.ridge_alpha,
-    )
-    return ValidatedResponseModel(
-        model=final_model,
-        training_table=final_training_table,
-        out_of_fold_expected=out_of_fold_expected_values,
-        observed_minus_expected=observed_minus_expected_values,
-        standardized_departure=standardized_departure,
-        overall_metrics=overall_metrics,
-        fold_metrics=pd.DataFrame.from_records(fold_metric_records),
-    )
+def _fit_validated_responses(
+    prepared: PreparedReferenceConditionData,
+    response_names: tuple[str, ...],
+    configuration: IntegrityConfiguration,
+    on_fold_complete: Callable[[], None] | None,
+) -> Iterator[tuple[str, ValidatedResponseModel]]:
+    """Validate responses one fold at a time, then yield independent final models.
+
+    Args:
+        prepared: One ordered sample table with fixed predictors and area weights.
+        response_names: Responses that passed screening; usable references can differ.
+        configuration: Shared fold, spline and ridge settings.
+        on_fold_complete: Optional per-response held-out fit notification; an
+            exception stops the next solver, including within a shared group.
+
+    Yields:
+        Each final response with its own training rows, predictions and metrics.
+        Group iteration can differ from presentation order.
+    """
+    table = prepared.table
+    usable = table["usable_for_gam"].to_numpy()
+    reference = usable & table["reference_site"].eq(1).to_numpy()
+    folds = table["spatial_fold"].to_numpy()
+    area_weights = table["area_weight_m2"].to_numpy(dtype=np.float64)
+    observed = {
+        name: pd.to_numeric(table[name], errors="coerce").to_numpy(dtype=np.float64)
+        for name in response_names
+    }
+    defined_reference = {
+        name: reference & np.isfinite(values) for name, values in observed.items()
+    }
+    expected = {name: np.full(len(table), np.nan) for name in response_names}
+    metrics: dict[str, list[dict[str, float]]] = {name: [] for name in response_names}
+
+    for fold in (*range(1, configuration.fold_count + 1), None):
+        training_candidates = reference if fold is None else reference & (folds != fold)
+        assessment = None if fold is None else usable & (folds == fold)
+        validation_table = None if assessment is None else table.loc[assessment]
+        # Position masks are compared exactly on this particular fold's ordered
+        # reference rows. DataFrame index labels need not be unique.
+        groups: dict[bytes, list[str]] = {}
+        for name in response_names:
+            key = np.packbits(defined_reference[name][training_candidates]).tobytes()
+            groups.setdefault(key, []).append(name)
+        for names in groups.values():
+            training_rows = table.loc[training_candidates & defined_reference[names[0]]]
+            imputation_values = calculate_imputation_values(
+                training_rows,
+                prepared.continuous_predictor_names,
+                prepared.categorical_predictor_name,
+            )
+            fits = habitat_condition.fit_responses_on_shared_rows(
+                training_rows,
+                tuple(names),
+                prepared.continuous_predictor_names,
+                prepared.categorical_predictor_name,
+                imputation_values,
+                validation_table=validation_table,
+                spline_knot_count=configuration.spline_knot_count,
+                ridge_alpha=configuration.ridge_alpha,
+            )
+            for name, model, fold_predictions in fits:
+                if assessment is None:
+                    all_reference_rows = defined_reference[name]
+                    overall = calculate_regression_metrics(
+                        observed[name][all_reference_rows],
+                        expected[name][all_reference_rows],
+                        area_weights[all_reference_rows],
+                    )
+                    rmse = overall["weighted_rmse"]
+                    residual = observed[name] - expected[name]
+                    yield name, ValidatedResponseModel(
+                        model=model,
+                        training_table=(
+                            training_rows.copy() if len(names) > 1 else training_rows
+                        ),
+                        out_of_fold_expected=expected[name],
+                        observed_minus_expected=residual,
+                        standardized_departure=(
+                            residual / rmse
+                            if rmse > 0
+                            else np.full_like(residual, np.nan)
+                        ),
+                        overall_metrics=overall,
+                        fold_metrics=pd.DataFrame.from_records(metrics[name]),
+                    )
+                else:
+                    assert fold_predictions is not None
+                    expected[name][assessment] = fold_predictions
+                    # Membership in the held-out reference set stays response-specific,
+                    # even when every training row outside this fold matched.
+                    held_out_reference = assessment & defined_reference[name]
+                    weights = area_weights[held_out_reference]
+                    metrics[name].append(
+                        {
+                            "spatial_fold": fold,
+                            "training_reference_rows": len(training_rows),
+                            "validation_reference_rows": int(
+                                np.count_nonzero(held_out_reference)
+                            ),
+                            "validation_reference_area_m2": float(weights.sum()),
+                            **calculate_regression_metrics(
+                                observed[name][held_out_reference],
+                                expected[name][held_out_reference],
+                                weights,
+                            ),
+                        }
+                    )
+                    if on_fold_complete is not None:
+                        on_fold_complete()
 
 
 @dataclass(frozen=True)
@@ -956,18 +934,18 @@ def fit_habitat_condition(
 
     if progress is not None:
         progress("Fitting response models", 0, total_fits)
-    responses: dict[str, ValidatedResponseModel] = {}
-    for name in fitted_names:
-        fitted = fit_response_with_spatial_validation(
-            prepared, name, configuration, on_fold_complete=report_completed_fit,
-        )
+    by_name: dict[str, ValidatedResponseModel] = {}
+    for name, fitted in _fit_validated_responses(
+        prepared, fitted_names, configuration, report_completed_fit,
+    ):
         reference_rmse = fitted.overall_metrics["weighted_rmse"]
         if not np.isfinite(reference_rmse) or reference_rmse <= 0:
             raise ValueError(
                 f"{name} has invalid cross-validated reference RMSE {reference_rmse}."
             )
-        responses[name] = fitted
+        by_name[name] = fitted
         report_completed_fit()
+    responses = {name: by_name[name] for name in fitted_names}
 
     if progress is not None:
         progress("Calibrating reference departures", 0, 1)

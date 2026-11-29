@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 import math
+from numbers import Integral
 from pathlib import Path
 import shutil
 
@@ -14,7 +15,9 @@ from rasterio.features import geometry_mask, geometry_window
 from rasterio.windows import Window, transform as window_transform
 from shapely.geometry import MultiPolygon, Polygon, mapping
 
-from .habitat_condition import FLOAT_NODATA, STATUS_NODATA, predict_raster_window
+from .habitat_condition import (
+    FLOAT_NODATA, STATUS_NODATA, RasterResponseModels, predict_raster_window,
+)
 from .habitat_training import FittedHabitatCondition, IntegrityConfiguration, fit_habitat_condition
 from .prepared_rasters import RasterBand, open_prepared_rasters
 from .prepared_sampling import sample_prepared_rasters
@@ -66,6 +69,7 @@ def run_habitat_condition(
     tile_origin: tuple[float, float] = (0, 0),
     assessment_mask: RasterBand | None = None,
     progress: Callable[[str, int, int], None] | None = None,
+    output_compression_threads: int = 1,
 ) -> HabitatConditionRun:
     """Fit reference-site responses and write Habitat condition maps for an AOI.
 
@@ -99,6 +103,10 @@ def run_habitat_condition(
         progress: Optional phase/completed/total callback passed through sampling
             and fitting. Prediction reports 0 then each written window. Raising
             cancels further work; all handles close and this run's files are removed.
+        output_compression_threads: Use 1 (default) when the job has one CPU or
+            shares an unspecified allocation. Pass 2 when the caller grants this
+            job capacity for parallel lossless TIFF compression. This setting
+            applies only to the five output writers.
 
     Returns:
         Five completed GeoTIFF paths and the existing fitted result. The output grid
@@ -107,8 +115,8 @@ def run_habitat_condition(
         during the call; their grids and metadata are admitted once by the reader.
 
     Raises:
-        ValueError: If band roles or window size are invalid, or the existing reader,
-            sampler or fitter rejects the supplied inputs or numerical fit.
+        ValueError: If band roles, window size or output compression threads are
+            invalid, or the reader, sampler or fitter rejects the inputs or fit.
         FileExistsError: If the output directory already exists.
         OSError: If output creation or cleanup fails.
         RasterioError: If a source or output raster cannot be opened, read or written.
@@ -124,6 +132,9 @@ def run_habitat_condition(
     if window_size_pixels <= 0:
         raise ValueError("Prediction window size must be positive.")
 
+    if not isinstance(output_compression_threads, Integral) or output_compression_threads not in (1, 2):
+        raise ValueError("Output compression threads must be 1 or 2.")
+    writer_threads = str(int(output_compression_threads))
     output_directory.mkdir()
     try:
         with open_prepared_rasters(
@@ -152,7 +163,9 @@ def run_habitat_condition(
             response_names = tuple(fitted.responses)
             predictor_indices = [reader.band_names.index(name) for name in fitted.predictor_names]
             response_indices = [reader.band_names.index(name) for name in response_names]
-            response_models = tuple(response.model for response in fitted.responses.values())
+            response_models = RasterResponseModels(
+                tuple(response.model for response in fitted.responses.values())
+            )
             reference_rmses = tuple(
                 response.overall_metrics["weighted_rmse"] for response in fitted.responses.values()
             )
@@ -179,7 +192,7 @@ def run_habitat_condition(
                         crs=reader.crs, transform=window_transform(crop, reader.transform),
                         compress="deflate", predictor=2 if is_status else 3,
                         tiled=True, blockxsize=256, blockysize=256, interleave="band",
-                        BIGTIFF="IF_SAFER",
+                        BIGTIFF="IF_SAFER", NUM_THREADS=writer_threads,
                     ))
                     destination.descriptions = descriptions
                     writers.append(destination)

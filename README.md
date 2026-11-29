@@ -1,17 +1,325 @@
 # NHI Terrestrial Integrity Modeling
 
-First-pass local analysis scripts for raster stacks exported from Google Earth Engine.
+This model identifies where ecological conditions across a region are consistent with those observed at reference sites within the same region, accounting for differences in the local environment. Ecological conditions can be characterized by any number of measurable variables. For example, we might consider how leaf area index (LAI) and vegetation greenness vary with rainfall, temperature, and landform.
 
-## Install the Habitat condition library
+We first build models that describe the relationships between these ecological response variables and environmental predictors using data from reference sites. To characterize how well these models predict ecological conditions within reference sites, we divide the reference areas into spatial blocks and iteratively hold out groups of blocks from model fitting. For each held-out pixel, we use its local environmental conditions, including landform when selected, to predict each response variable. We then subtract the predicted value from the observed value to calculate a residual. Repeating this process across all groups of blocks gives us a distribution of residuals that characterizes the magnitude and covariance of prediction errors within reference sites. We then use Mahalanobis distance to evaluate how closely the residuals at any new pixel resemble those observed within the reference sites. Mahalanobis distance helps us account for both the typical magnitude of residuals for each response variable and how residuals across different variables tend to vary together.
 
-The callable runner requires Python 3.11 or newer. Install it from a checkout:
+For example, suppose that within reference sites, pixels with higher-than-predicted leaf area also tend to have higher-than-predicted vegetation greenness. Now consider two new pixels with the same amount of higher-than-predicted leaf area. One is greener than predicted, while the other is less green than predicted by an equivalent amount. Although the magnitude of their residuals is identical, the second pixel has a larger Mahalanobis distance (assuming reference residuals are centered around zero) because its combination of residuals is less characteristic of the ecological conditions observed within reference sites.
+
+The resulting distance therefore reflects not simply how much ecological conditions deviate from expectations, but how unusual those deviations are relative to the patterns of ecological variability observed within reference sites. It is then not unreasonable to say areas with the lower deviation of ecological conditions from expected appear "similar" to those in the base reference areas.
+
+### Example of mapping ecological similarity in Sabah, Malaysian Borneo
+
+In this example we arbitrarily choose some protected areas as our reference sites in Sabah. In practice these sites should be chosen based on well known classifications and expert opinion. [Map ecosystem similarity to reference conditions in EOLabs](https://resilience.wwfus.science/) · [Run the model directly](#run-the-model-directly)
+
+![Map of Sabah. Dark outlines enclose the pale yellow reference sites, including Maliau Basin. An orange line bounds the study area. A and B mark two scored pixels outside the reference sites.](docs/images/sabah-annotated-map.jpg)
+
+The pale yellow polygons with dark outlines are the reference sites. The outer
+orange outline marks the area of interest. Outside the reference sites,
+scores rise from purple through green to bright yellow. A higher score means
+the pixel's prediction errors are more typical of those at the reference sites.
+
+The map labels two 500 m pixels, A and B. The similarity score is the
+fraction of the area represented by held-out reference pixels with a larger
+Mahalanobis distance than the labeled pixel.
+
+| Area | What the score means | Similarity score |
+| --- | --- | ---: |
+| <img src="docs/images/sabah-pixel-a.png" width="132" alt="Close-up around A, beside a pale yellow reference polygon. The circle marks the scored pixel."><br>A · Southern Sabah | About 75% of the represented reference area had a larger distance than A. | 0.749 |
+| <img src="docs/images/sabah-pixel-b.png" width="132" alt="Close-up around B, with the sampled pixel circled in a mostly purple area."><br>B · Western Sabah | Only 0.34% of the represented reference area had a larger distance than B. | 0.0034 |
+
+<details>
+<summary>Sabah reference sites and EOLabs setup</summary>
+
+![EOLabs setup on satellite imagery. The orange outline is the Sabah area of interest and the pale yellow, dark-edged polygons are the protected areas selected as reference sites.](docs/images/sabah-reference-sites.jpg)
+
+The reference boundaries come from the September 2026 edition of the
+protected-area layer in EOLabs (`Terrestrial_PA_Ia.gpkg`), filtered to
+Malaysia. Reference pixels had to fall inside both a selected polygon and
+the Sabah boundary. The map and close-ups use the CARTO basemap with
+© OpenStreetMap contributors. [Protected Planet data](https://www.protectedplanet.net/en/data/wdpca) · [EOLabs result with its score histogram](docs/images/sabah-reference-similarity.jpg)
+
+</details>
+
+### How the model measures similarity
+
+We fit a separate model for each ecological response using data from the
+reference sites. Each model is additive, with a cubic spline for each
+continuous predictor. When landform is included, the spline functions are
+shared across classes and each class has its own offset.
+
+```math
+\hat{y}_{ij} = \hat{b}_j +
+\boldsymbol{\phi}_j(\mathbf{x}_i,c_i)^\top
+\hat{\boldsymbol{\beta}}_j
+```
+
+where $\hat{y}_{ij}$ is the predicted value of response $j$ at pixel $i$,
+$\mathbf{x}_i$ is the vector of continuous predictors, and $c_i$ is the
+landform class. The feature vector $\boldsymbol{\phi}_j$ contains the
+spline basis terms and any selected landform indicators, with fitted coefficients
+$\hat{\boldsymbol{\beta}}_j$ and intercept $\hat{b}_j$.
+
+Models are fitted by minimizing the area-weighted sum of squared residuals
+with a ridge penalty on the coefficients:
+
+```math
+(\hat b_j,\hat{\boldsymbol{\beta}}_j)
+= \underset{b,\,\boldsymbol{\beta}}{\arg\min}
+\left\{
+\sum_{r\in R_j} w_r
+\left[y_{rj}-b-
+\boldsymbol{\phi}_j(\mathbf{x}_r,c_r)^\top
+\boldsymbol{\beta}\right]^2
++\lambda\lVert\boldsymbol{\beta}\rVert_2^2
+\right\}
+```
+
+where $R_j$ is the set of usable reference pixels for response $j$,
+$y_{rj}$ is the observed response, $a_r$ is the area represented by
+pixel $r$, $w_r$ is the corresponding area weight normalized to have
+a mean of one within each fit, and $\lambda$ controls the strength
+of regularization.
+
+To characterize predictive performance while accounting for spatial
+dependence, we group reference pixels into spatial blocks and assign
+entire blocks to cross-validation folds. For each fold, models are
+fitted on the remaining folds and used to predict responses in the
+held-out blocks.
+
+For each response, we calculate the cross-validated residuals and their
+area-weighted root mean squared error (RMSE):
+
+```math
+e_{rj}^{\mathrm{cv}} = y_{rj} - \hat{y}_{rj}^{\mathrm{cv}}
+```
+
+```math
+s_j = \sqrt{
+\frac{\sum_{r\in R_j}a_r(e_{rj}^{\mathrm{cv}})^2}
+{\sum_{r\in R_j}a_r}
+}
+```
+
+where $\hat{y}_{rj}^{\mathrm{cv}}$ is the prediction obtained from the
+model fitted without the fold containing pixel $r$.
+
+Each response model is then refitted using all its usable reference pixels
+and applied to each eligible pixel across the region. Residuals are
+standardized using the cross-validated RMSE for each response:
+
+```math
+z_{ij} = \frac{y_{ij}-\hat{y}_{ij}}{s_j}
+```
+
+For $m$ ecological responses, the standardized residual vector at
+pixel $i$ is:
+
+```math
+\mathbf{z}_i = (z_{i1},\ldots,z_{im})^\top
+```
+
+This standardization expresses residuals in units of typical prediction
+error at reference sites, providing a common scale for interpreting
+residuals across responses.
+
+We calculate the mean and covariance of standardized cross-validated
+residuals to characterize their variability within reference sites,
+including which responses tend to be overpredicted or underpredicted
+together.
+
+Let $R$ be the set of reference pixels with cross-validated residuals
+for all $m$ responses, and let $`\mathbf{z}_r^{\mathrm{cv}}`$ be the
+corresponding standardized residual vector, with elements
+$`e_{rj}^{\mathrm{cv}}/s_j`$.
+
+The normalized area weights, weighted mean, and weighted covariance are:
+
+```math
+\begin{aligned}
+q_r &= \frac{a_r}{\sum_{t\in R}a_t} \\[6pt]
+\boldsymbol{\mu} &= \sum_{r\in R}q_r\mathbf{z}_r^{\mathrm{cv}} \\[6pt]
+C &= \sum_{r\in R}q_r
+(\mathbf{z}_r^{\mathrm{cv}}-\boldsymbol{\mu})
+(\mathbf{z}_r^{\mathrm{cv}}-\boldsymbol{\mu})^\top
+\end{aligned}
+```
+
+To improve the numerical stability of the covariance inverse, we
+apply shrinkage toward a diagonal covariance matrix:
+
+```math
+C_\rho = (1-\rho)C +
+\rho\,\mathrm{diag}(C_{11},\ldots,C_{mm})
+```
+
+The shrinkage parameter $\rho$ reduces the influence of estimated
+covariances while preserving individual response variances.
+
+We calculate the Mahalanobis distance between the standardized residual
+vector at each pixel and the mean of the reference residual distribution:
+
+```math
+D_i = \sqrt{
+(\mathbf{z}_i-\boldsymbol{\mu})^\top
+C_\rho^{-1}
+(\mathbf{z}_i-\boldsymbol{\mu})
+}
+```
+
+This distance accounts for both the magnitude of residuals and the
+extent to which their combination is characteristic of reference sites.
+
+Although residuals are standardized by their cross-validated RMSE,
+this standardization does not affect the resulting Mahalanobis distance
+for a fixed $\rho$. Mahalanobis distance is invariant to rescaling
+individual responses when the covariance matrix and its diagonal
+shrinkage target are rescaled accordingly. The covariance matrix
+itself accounts for differences in the magnitude and units of
+residuals across responses.
+
+#### Measure relative ecological similarity
+
+To express distance as a relative measure of ecological similarity,
+we compare each pixel's distance with the empirical distribution of
+cross-validated reference distances:
+
+```math
+P_i = \sum_{r\in R}q_r\,\mathbf{1}
+\left[D_r^{\mathrm{cv}}\leq D_i\right]
+```
+
+```math
+S_i = 1-P_i
+```
+
+where $D_r^{\mathrm{cv}}$ is calculated using the standardized
+cross-validated residual vector at reference pixel $r$.
+
+The resulting similarity score $S_i$ represents the proportion of
+reference area with a greater Mahalanobis distance than pixel $i$.
+Higher values indicate that the combination of residuals at a pixel
+is more typical of those observed at reference sites, given its
+local environmental conditions.
+
+It's worth noting that similarity is a relative measure of ecological conditions rather than
+an absolute measure of ecosystem integrity. By construction,
+approximately half of the represented reference area will itself have
+cross-validated similarity scores below 0.5, assuming negligible ties
+and sufficiently small individual area weights.
+
+A similarity score of 0.3, for example, means that 30% of the reference
+area exhibits a more unusual combination of residuals than the pixel
+being evaluated. It does not mean that the pixel retains 30% of its
+expected ecological condition.
+
+Low similarity indicates that ecological conditions are atypical
+relative to the reference sites, but does not necessarily indicate
+ecological degradation. Differences may also reflect natural
+variability not adequately represented by the reference sites or
+environmental predictors. The ecological interpretation of similarity
+therefore depends on the selection of reference sites, response
+variables, and environmental predictors.
+
+The model scores pixels outside the reference sites that have sufficient
+predictor coverage and observations for every fitted response. To interpret
+a low score, the signed error for each response tells you which observations
+were above or below expectation. Identifying the ecological cause requires
+local evidence. [Model fitting and validation](scripts/habitat_training.py) · [Distance and raster prediction](scripts/habitat_condition.py)
+
+### Google Earth Engine datasets
+
+The supplied Earth Engine configuration defines 20 candidate environmental
+predictors and 18 candidate responses that describe vegetation. Coverage varies
+by region. For example, gridMET drought covers the contiguous United States.
+[Dataset IDs and variable definitions](config/south_africa_reference_condition_analysis.toml) · [Earth Engine calculations](scripts/earth_engine_stack.py)
+
+| Model role | Measurement | Earth Engine dataset or provider |
+| --- | --- | --- |
+| Predictor | Temperature, precipitation, growing-season climate, rainfall variability and drought | [ERA5 daily][era5d], [ERA5 monthly][era5m], [MODIS growing-season dates][phenology], [gridMET drought][drought] |
+| Predictor | Burned months, variation in surface water and distance to streams | [VIIRS burned area (VNP64A1)][fire], [JRC monthly water history][water], [MERIT Hydro][hydro] |
+| Predictor | Soil organic carbon (5–15 cm), soil moisture (10–40 cm) and snow depth when present | [ISRIC SoilGrids][soil], [GLDAS Noah 2.1][gldas], [SMAP L4 (SPL4SMGP v8)][smap] |
+| Predictor | Landform class (categorical), topographic diversity (continuous) and annual evapotranspiration | [ERGo SRTM landforms][srtm], [ERGo ALOS topographic diversity][alos], [MODIS evapotranspiration (MOD16A2GF)][et] |
+| Response | Median and 95th-percentile vegetation greenness (NDVI) | [Landsat 8-day NDVI][landsat] |
+| Response | Green-up timing, length and number of growing seasons | [MODIS land cover dynamics (MCD12Q2)][phenology] |
+| Response | Short vegetation height, tree cover, non-tree vegetation cover and bare ground | [Global Pasture Watch short vegetation height][height], [MODIS vegetation continuous fields (MOD44B)][cover] |
+| Response | Leaf area, fraction of photosynthetically active radiation absorbed by vegetation, and net and gross primary productivity | [MODIS LAI/FPAR (MOD15A2H)][lai], [MODIS annual productivity (MOD17A3HGF)][productivity] |
+| Reference site selection | Persistent grassland with low human pressure, used to select reference sites in the South Africa example | [Global Pasture Watch grassland probability][grassland], [Global Human Modification 2022][hm], [WCS Human Footprint (HII)][hii] |
+
+[grassland]: https://developers.google.com/earth-engine/datasets/catalog/projects_global-pasture-watch_assets_ggc-30m_v1_nat-semi-grassland_p
+[hm]: https://zenodo.org/records/14502573
+[hii]: https://wcshumanfootprint.org/data-access
+[landsat]: https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_COMPOSITES_C02_T1_L2_8DAY_NDVI
+[phenology]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q2
+[height]: https://developers.google.com/earth-engine/datasets/catalog/projects_global-pasture-watch_assets_gsvh-30m_v1_short-veg-height_m
+[cover]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD44B
+[lai]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD15A2H
+[productivity]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD17A3HGF
+[era5d]: https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_DAILY
+[era5m]: https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_MONTHLY
+[drought]: https://developers.google.com/earth-engine/datasets/catalog/GRIDMET_DROUGHT
+[fire]: https://developers.google.com/earth-engine/datasets/catalog/NASA_VIIRS_002_VNP64A1
+[water]: https://developers.google.com/earth-engine/datasets/catalog/JRC_GSW1_4_MonthlyHistory
+[hydro]: https://developers.google.com/earth-engine/datasets/catalog/MERIT_Hydro_v1_0_1
+[soil]: https://docs.isric.org/globaldata/soilgrids/access_on_gee.html
+[gldas]: https://developers.google.com/earth-engine/datasets/catalog/NASA_GLDAS_V021_NOAH_G025_T3H
+[smap]: https://developers.google.com/earth-engine/datasets/catalog/NASA_SMAP_SPL4SMGP_008
+[srtm]: https://developers.google.com/earth-engine/datasets/catalog/CSP_ERGo_1_0_Global_SRTM_landforms
+[alos]: https://developers.google.com/earth-engine/datasets/catalog/CSP_ERGo_1_0_Global_ALOS_topoDiversity
+[et]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD16A2GF
+
+---
+
+## Run the model directly
+
+EOLabs has this workflow built in for predefined regions, including the Sabah
+example above. For your own area of interest, you can run the model from the
+command line with the scripts included in this repository. The South Africa
+example below prepares the Earth Engine data and selects grassland reference
+sites. If you already have aligned predictor, response and reference rasters,
+you can pass them to the Python library.
+[Python library and inputs](#install-the-habitat-condition-library)
+
+### Run the South Africa example
+
+Run the commands below from the repository root with Python 3.11 or newer. In
+the example TOML, set `earth_engine.project` to a registered Earth Engine
+project you can use. The South Africa boundary is included. For another
+grassland region, copy the configuration and change `analysis.aoi_path`.
+
+To restrict predictions to grassland, supply `data/grassland_mask_2018.tif`
+with target pixels equal to 1. To score the full eligible AOI, remove both
+`application_mask_path` and `application_mask_label` from `[inference]`. Paths
+in the TOML are relative to the configuration file. [Example configuration](config/south_africa_reference_condition_analysis.toml)
+
+```powershell
+python -m pip install -r requirements.txt
+earthengine authenticate
+
+$analysis = "config/south_africa_reference_condition_analysis.toml"
+$sampleName = "south_africa_reference_condition_2018_spatial_sample"
+python -m scripts.fetch_gee_raster_tiles $analysis
+python -m scripts.build_spatial_sample $analysis
+python -m scripts.fit_grassland_integrity_parameters $analysis "outputs/samples/$sampleName.parquet"
+python -m scripts.apply_reference_condition_models $analysis "outputs/integrity_parameters/$sampleName"
+```
+
+Open `*_reference_similarity.png` in the analysis subfolder of
+`outputs/reference_condition_inference/`. The command-line workflow writes
+the departure percentile to `*_reference_departure_percentile.tif` and maps
+its complement, reference similarity. The Python runner writes the similarity
+directly to `reference_similarity.tif`.
+
+### Install the Habitat condition library
+
+Install the runner from a checkout with Python 3.11 or newer.
 
 ```shell
 python -m pip install .
 ```
 
-For a pinned application dependency, put this in its requirements file, replacing
-`<full-commit-sha>` with the chosen Git commit:
+To pin the dependency, use the following entry in your application's requirements
+file, replacing `<full-commit-sha>` with the chosen Git commit.
 
 ```text
 nhi-terrestrial-integrity-modeling @ git+https://github.com/springinnovate/nhi-terrestrial-integrity-modeling.git@<full-commit-sha>
@@ -23,21 +331,29 @@ from nhi_terrestrial_integrity_modeling.prepared_rasters import RasterBand
 from nhi_terrestrial_integrity_modeling.habitat_training import IntegrityConfiguration
 ```
 
-The [runner's callable contract](scripts/prepared_runner.py) describes its named
-raster bands, aligned EPSG:6933 inputs, AOI, preset settings and result files.
-The base installation contains the prepared-raster runner and its dependencies.
-The CLI workflows below run from this checkout with
-`python -m pip install -r requirements.txt`.
+Pass `run_habitat_condition` named predictor and response bands on the same
+EPSG:6933 grid, a binary reference band (1 marks reference sites), a polygonal
+AOI in that CRS, the fitting settings and a new output directory. If a predictor
+is categorical, pass its name as `categorical_predictor_name`. Omit that argument
+for continuous-only models. An optional assessment mask
+limits which pixels get predictions. The result includes paths to the
+similarity, expected-response, raw-deviation, standardized-deviation and status
+GeoTIFFs. [Parameters and return values](scripts/prepared_runner.py) · [Runnable examples](tests/test_prepared_runner.py)
+
+Each of the five output GeoTIFFs uses one compression thread by default. Set
+`output_compression_threads=2` to use two threads per output when two CPUs are
+available. This setting overrides GDAL's global thread count for these files.
+Allow for the total CPU demand when running simultaneous jobs.
 
 The packaging test also needs the build dependencies declared in
 [pyproject.toml](pyproject.toml) installed in the test environment. Run the tests
 with `python -m unittest discover -s tests`.
 
-## Build the original Earth Engine image
+### Build the original Earth Engine image
 
 Install the optional client with `python -m pip install ".[earth-engine]"`.
-The scientific builder returns an Earth Engine image; the calling application
-initializes Earth Engine and owns downloading, progress and caching.
+The builder returns an Earth Engine image. The calling application initializes
+Earth Engine and handles downloads and caching.
 
 ```python
 from importlib.resources import as_file, files
@@ -52,12 +368,15 @@ with as_file(resource) as path:
 image = build_earth_engine_stack(stack)  # After the caller initializes Earth Engine.
 ```
 
-This uses the original scientific definition independently of its example AOI,
-project, cache and fitting settings. It does not open the AOI or request pixels.
-The caller chooses which bands to download; `d01` is the original computed
-reference mask, not a substitute for user-selected reference sites.
+This builds the original scientific stack independently of the example AOI,
+project, cache and fitting settings. The caller chooses which bands to download
+and supplies the reference sites for a prepared-raster run. Band `d01` contains
+the reference mask defined for the grassland example.
 
-## Cache Earth Engine raster tiles for an AOI
+<details>
+<summary>Command reference for tile caching, spatial sampling, masks, model fitting and inference</summary>
+
+### Cache Earth Engine raster tiles for an AOI
 
 Fetch an analysis-defined raster stack directly from Earth Engine without retaining a
 complete AOI-sized export. Authenticate the Earth Engine Python client once, then
@@ -80,15 +399,12 @@ by 128 pixel tiles in the NSIDC EASE-Grid 2.0 Global equal-area projection
 reuse the same cache files. The default complete stack is available for 2015 through
 2019.
 
-TOML is a configuration format similar in purpose to YAML, with explicit sections,
-key-value pairs, and repeated `[[bands]]` tables. One analysis file controls its
-identity and display name, local AOI, year, Earth Engine project and cache, cache grid,
-reference thresholds, sampling design, model settings and selected responses,
-inference settings, Earth Engine datasets, and ordered bands. Local paths are resolved
-relative to the TOML. Each band declares a stable ID, Python computation key, output
-suffix, display name, pipeline role (`reference`, `response`, or `predictor`), data
-type, and source aliases. Python still implements calculations such as phenology and
-growing-season aggregation; TOML selects and orders those implementations.
+One TOML file defines the analysis name, AOI, year, Earth Engine project, cache
+and grid, reference thresholds, sampling, model settings, inference settings and
+datasets. Local paths are relative to the TOML. Each `[[bands]]` entry selects
+a Python calculation and gives its ID, output suffix, display name, role
+(`reference`, `response` or `predictor`), data type and sources. The order of
+these entries sets the order of the raster bands.
 
 The TOML-defined AOI may be a GeoJSON, GeoPackage, Shapefile, or another
 GDAL-readable vector dataset. It must contain exactly one polygonal layer with a
@@ -128,7 +444,7 @@ analysis is run again. `computePixels` requests are interactive calls rather tha
 persistent Earth Engine batch tasks, so an in-flight request cannot be recovered
 after the process restarts.
 
-## Build a spatial sample from cached tiles
+### Build a spatial sample from cached tiles
 
 After fetching the analysis, build its model-ready sample directly from the validated
 Earth Engine tile cache:
@@ -181,7 +497,7 @@ occupancy, weight reconstruction, missingness, and verified Parquet metadata. Us
 `--no-band-report`, `--no-location-figure`, or `--no-progress` to suppress optional
 output.
 
-## Convert a numeric raster to a binary mask
+### Convert a numeric raster to a binary mask
 
 Convert one byte, integer, or floating-point raster band into a single-band 0/1
 GeoTIFF with the same width, height, CRS, transform, and pixel alignment as the
@@ -211,7 +527,7 @@ overviews:
 
 ```powershell
 python scripts/utils/raster_to_binary_mask.py `
-  D:\eolab_data\nat_semi_grassland_p\nat_semi_grassland_p_2018.tif `
+  data\nat_semi_grassland_p_2018.tif `
   outputs\masks\nat_semi_grassland_p_2018_80.tif `
   ">=80" `
   --cog
@@ -225,7 +541,7 @@ are installed. The portable Rasterio fallback reports bytes written instead. Use
 `--overwrite` to replace an existing output only after validation succeeds, and
 `--no-progress` to suppress both progress stages.
 
-## Fit ecological-response reference conditions
+### Fit ecological-response reference conditions
 
 Fit separate additive models for bands assigned the TOML `response` role. The workflow
 trains only on supplied reference rows. Each model estimates the response expected at
@@ -248,13 +564,11 @@ spatial-fold support are listed with a reason and skipped. Set `model.responses`
 response-band aliases such as `["d02", "d03", "d11"]` to fit a smaller candidate
 set; an empty list selects every configured response.
 
-Each continuous response receives its own regularized additive ridge regression.
-Configured continuous predictors enter as independent cubic splines, an optional
-categorical predictor enters as one-hot categories, and no interactions are included.
-The validation design combines each 4 by 4 group of 25 km sampling blocks into a 100
-km validation block. Whole validation blocks are assigned to one of five folds. Each
-model is trained on reference rows outside one grouped block fold, then predicts
-expected reference condition for every usable row inside that fold.
+Each response uses additive ridge regression. Continuous predictors enter as
+cubic splines. When landform is included, each class has its own offset. For the
+South Africa example, each group of 4 × 4 sampling blocks (25 km each) forms a
+100 km validation block. Blocks are assigned to five folds. Each model trains
+on reference samples in four folds and predicts the usable pixels in the fifth.
 
 Predictors covering less than 80% of represented sample area are removed. Rows missing
 more than 20% of retained predictors are flagged and excluded from fitting. For every
@@ -295,7 +609,7 @@ runnable command. The cache-backed sampler and response-model script use it for
 consistent analysis naming, equal-area spatial configuration, predictor screening, fold
 assignment, training-only imputation, weighted quantiles, and spatial-fold figures.
 
-## Apply reference-condition models to cached rasters
+### Apply reference-condition models to cached rasters
 
 Apply every final ecological-response model from one completed model run to its
 analysis AOI using the validated Earth Engine tiles selected by the TOML:
@@ -440,3 +754,5 @@ diagnostic reference-condition deviations, not grassland integrity maps. Positiv
 standardized deviation means observed is above expected. The percentile combines
 multivariate departure without assigning ecological direction, so integrity
 interpretation remains a separate modeling decision.
+
+</details>
