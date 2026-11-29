@@ -1,8 +1,228 @@
 # NHI Terrestrial Integrity Modeling
 
-First-pass local analysis scripts for raster stacks exported from Google Earth Engine.
+## Where does vegetation follow the gradients seen at reference sites?
 
-## Install the Habitat condition library
+A dry ridge can have less tree cover than a wet valley even when both follow the
+same ecological gradient. Given the rainfall, soils and terrain at each location,
+what vegetation would we expect at each one? The model learns those relationships
+at reference sites you choose, then predicts vegetation across your region. It
+compares observations with predictions using Mahalanobis distance. **The errors
+at held-out reference sites define what “close” means**, including how different
+responses miss their predictions together.
+
+**Try the map.** In EOLabs, open **Choose a tool → Data tools → Map ecosystem
+similarity to reference conditions**. Choose an area of interest (AOI) and
+reference sites, run the tool, then pick pixels outside the sites to compare.
+[Open the WWF Resilience Platform](https://resilience.wwfus.science/) · [Run the analysis locally](#run-the-analysis)
+
+![EOLabs map of Sabah with cream reference polygons, a purple-to-yellow similarity surface and a histogram of scores.](docs/images/sabah-reference-similarity.jpg)
+
+**Sabah, Malaysian Borneo, 2018.** The map scores 237,189 pixels outside the
+cream reference polygons. Purple marks the largest departures. Scores rise
+through green to bright yellow where observations most closely match the
+reference pattern.
+
+| Location | Similarity | What the model found |
+| --- | ---: | --- |
+| 4.39571° N, 116.93848° E | 0.749 | About 75% of the represented reference area had a larger combined prediction error than this pixel. |
+| 5.01434° N, 116.31775° E | 0.0034 | Less than 1% had a larger error. The vegetation here departs unusually far from expectation for its setting. |
+
+<details>
+<summary>See the area of interest and the sites used to train the Sabah model</summary>
+
+![EOLabs setup with the Sabah analysis boundary in orange and the selected protected-area polygons in cream on satellite imagery.](docs/images/sabah-reference-sites.jpg)
+
+The orange outline is the Sabah workshop area. For this illustration we chose
+the catalog's Category Ia protected-area polygons (`Terrestrial_PA_Ia.gpkg`,
+September 2026), filtered to Malaysia (`ISO3` equals `MYS`). Only pixels inside
+both a reference polygon and the AOI could train the models. We used the
+prepared 2018 Earth Engine inputs on a 500 m grid. The score describes
+similarity to this choice of sites. [Protected Planet data](https://www.protectedplanet.net/en/data/wdpca)
+
+</details>
+
+### How the model measures similarity
+
+#### Learn the gradients at reference sites
+
+For pixel $i$, let $\mathbf{x}_i$ be its environmental predictors, such as
+rainfall, soil moisture and landform. Let $\mathbf{y}_i$ collect its $m$ observed
+ecological responses, such as tree cover, green-up timing and productivity.
+For each response $j$, fit a separate curve to the usable reference samples
+$R_j$. The feature vector $\boldsymbol{\phi}_j(\mathbf{x})$ contains cubic
+spline terms for each continuous predictor and indicator terms for landform.
+The ridge fit estimates an intercept $b_j$ and coefficients $\boldsymbol{\beta}_j$.
+
+```math
+(\hat b_j,\hat{\boldsymbol{\beta}}_j)
+= \underset{b,\,\boldsymbol{\beta}}{\arg\min}
+\left\{
+\sum_{r\in R_j} w_r
+  \left[y_{rj}-b-\boldsymbol{\phi}_j(\mathbf{x}_r)^\top\boldsymbol{\beta}\right]^2
++ \lambda\lVert\boldsymbol{\beta}\rVert_2^2
+\right\}
+```
+
+Each sampled pixel represents an area $a_r$. The fit weights $w_r$ are those
+areas scaled to a mean of one within the fit. The penalty $\lambda$ controls
+how strongly the coefficients are shrunk.
+
+#### Measure error where the model has never trained
+
+Hold out whole spatial blocks of reference sites. The South Africa configuration
+assigns 100 km blocks to five folds. For each reference pixel $r$ in fold
+$k(r)$, predict its response with a model trained on the other folds.
+Pool the held-out errors to get one area-weighted root mean squared error
+(RMSE) $s_j$ per response.
+
+```math
+e^{\mathrm{cv}}_{rj}=y_{rj}-\hat f_j^{(-k(r))}(\mathbf{x}_r),
+\qquad
+s_j=\sqrt{\frac{\sum_{r\in R_j}a_r(e^{\mathrm{cv}}_{rj})^2}
+                    {\sum_{r\in R_j}a_r}}
+```
+
+A tree-cover observation five percentage points below prediction is half a
+typical error if the held-out RMSE is ten points. The signed standardized
+error is $-0.5$. The held-out errors also show which responses tend to miss
+together. For example, overpredicting both gross and net productivity may be
+common at reference sites.
+
+#### Predict across the region and compare the errors
+
+Refit each response on all its usable reference sites. At an eligible AOI
+pixel, apply each final model to the local environment, collect the expected
+responses into a vector, and scale the observed-minus-expected differences.
+
+```math
+\begin{aligned}
+\hat f_j(\mathbf{x}_i) &= \hat b_j+\boldsymbol{\phi}_j(\mathbf{x}_i)^\top\hat{\boldsymbol{\beta}}_j \\
+\hat{\mathbf y}_i &= \big(\hat f_1(\mathbf{x}_i),\ldots,\hat f_m(\mathbf{x}_i)\big)^\top \\
+\mathbf z_i &= \operatorname{diag}(s_1,\ldots,s_m)^{-1}(\mathbf y_i-\hat{\mathbf y}_i)
+\end{aligned}
+```
+
+For calibration, form $\mathbf z_r^{\mathrm{cv}}$ from the held-out errors
+divided by the same RMSEs. Over the reference samples with all $m$ responses,
+let $q_r=a_r/\sum_t a_t$ be each sample's share of represented area. Their
+weighted center $\boldsymbol{\mu}$ and covariance $C$ describe the size and
+direction of errors seen together at reference sites.
+
+```math
+\begin{aligned}
+\boldsymbol{\mu} &= \sum_r q_r\mathbf z_r^{\mathrm{cv}} \\
+C &= \sum_r q_r(\mathbf z_r^{\mathrm{cv}}-\boldsymbol{\mu})
+                 (\mathbf z_r^{\mathrm{cv}}-\boldsymbol{\mu})^\top \\
+C_\rho &= (1-\rho)C+\rho\,\operatorname{diag}(C_{11},\ldots,C_{mm})
+\end{aligned}
+```
+
+Shrinkage toward the diagonal stabilizes the inverse when responses are
+strongly correlated ($\rho=0.10$ in the supplied configuration). The
+**Mahalanobis distance** measures how far a pixel's error vector lies from
+that reference center. An error along a direction that varies widely among
+reference sites counts less than an equally large error in a tightly
+constrained direction.
+
+```math
+D_i=\sqrt{(\mathbf z_i-\boldsymbol{\mu})^\top C_\rho^{-1}(\mathbf z_i-\boldsymbol{\mu})}
+```
+
+Compute each reference distance $D_r^{\mathrm{cv}}$ the same way using its
+held-out vector. Rank the mapped pixel against that distribution. The
+departure percentile $P_i$ counts the area at or below its distance.
+EOLabs displays the complementary **reference similarity** $S_i$.
+
+```math
+P_i=\sum_r q_r\,\mathbf{1}\!\left[D_r^{\mathrm{cv}}\le D_i\right],
+\qquad S_i=1-P_i
+```
+
+Larger $S_i$ means the combined response is more reference-like for that
+environment. Reference pixels and pixels missing a fitted response receive
+no similarity score. To investigate a low score, inspect the signed
+response rasters to see which observations were above or below expectation.
+Attributing the departure to degradation takes ecological evidence.
+[Model fitting and validation](scripts/habitat_training.py) · [Distance and raster prediction](scripts/habitat_condition.py)
+
+### Earth Engine datasets
+
+The provided stack defines 18 candidate responses and 20 environmental predictors.
+Individual products have different footprints and native resolutions. For example,
+gridMET drought covers the contiguous United States. The model screens bands for
+coverage in the selected area. The grassland example also builds a reference
+mask (`d01`). The Sabah run supplied its own reference polygons.
+[Band definitions, asset IDs and thresholds](config/south_africa_reference_condition_analysis.toml) · [Earth Engine calculations](scripts/earth_engine_stack.py)
+
+| Role and bands | What the bands measure | Earth Engine catalog or data provider |
+| --- | --- | --- |
+| Reference mask · d01 | Persistent natural or semi-natural grassland with low human pressure | [Global Pasture Watch grassland probability][grassland], [Global Human Modification 2022][hm], [WCS Human Footprint (HII)][hii] |
+| Response · d02–d03 | Median and 95th-percentile vegetation greenness (NDVI) | [Landsat 8-day NDVI][landsat] |
+| Response · d04–d07, d17 | Green-up timing, length and number of growing seasons | [MODIS land cover dynamics (MCD12Q2)][phenology] |
+| Response · d08–d11 | Short vegetation height and fractions of tree cover, non-tree vegetation and bare ground | [Global Pasture Watch short vegetation height][height], [MODIS vegetation continuous fields (MOD44B)][cover] |
+| Response · d12–d16, d18–d19 | Leaf area, absorbed photosynthetically active radiation (FPAR), net and gross primary productivity | [MODIS LAI/FPAR (MOD15A2H)][lai], [MODIS annual productivity (MOD17A3HGF)][productivity] |
+| Predictor · d20–d29 | Temperature, precipitation, growing-season climate, rainfall variability and drought | [ERA5 daily][era5d], [ERA5 monthly][era5m], [MODIS growing-season dates][phenology], [gridMET drought][drought] |
+| Predictor · d30–d32 | Burned months, variation in surface water and distance to streams | [VIIRS burned area (VNP64A1)][fire], [JRC monthly water history][water], [MERIT Hydro][hydro] |
+| Predictor · d33–d34, d38–d39 | Soil organic carbon (5–15 cm), soil moisture (10–40 cm) and snow depth when present | [ISRIC SoilGrids][soil], [GLDAS Noah 2.1][gldas], [SMAP L4 (SPL4SMGP v8)][smap] |
+| Predictor · d35–d37 | Landform class, topographic diversity and annual evapotranspiration | [ERGo SRTM landforms][srtm], [ERGo ALOS topographic diversity][alos], [MODIS evapotranspiration (MOD16A2GF)][et] |
+
+[grassland]: https://developers.google.com/earth-engine/datasets/catalog/projects_global-pasture-watch_assets_ggc-30m_v1_nat-semi-grassland_p
+[hm]: https://zenodo.org/records/14502573
+[hii]: https://wcshumanfootprint.org/data-access
+[landsat]: https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_COMPOSITES_C02_T1_L2_8DAY_NDVI
+[phenology]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q2
+[height]: https://developers.google.com/earth-engine/datasets/catalog/projects_global-pasture-watch_assets_gsvh-30m_v1_short-veg-height_m
+[cover]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD44B
+[lai]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD15A2H
+[productivity]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD17A3HGF
+[era5d]: https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_DAILY
+[era5m]: https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_MONTHLY
+[drought]: https://developers.google.com/earth-engine/datasets/catalog/GRIDMET_DROUGHT
+[fire]: https://developers.google.com/earth-engine/datasets/catalog/NASA_VIIRS_002_VNP64A1
+[water]: https://developers.google.com/earth-engine/datasets/catalog/JRC_GSW1_4_MonthlyHistory
+[hydro]: https://developers.google.com/earth-engine/datasets/catalog/MERIT_Hydro_v1_0_1
+[soil]: https://docs.isric.org/globaldata/soilgrids/access_on_gee.html
+[gldas]: https://developers.google.com/earth-engine/datasets/catalog/NASA_GLDAS_V021_NOAH_G025_T3H
+[smap]: https://developers.google.com/earth-engine/datasets/catalog/NASA_SMAP_SPL4SMGP_008
+[srtm]: https://developers.google.com/earth-engine/datasets/catalog/CSP_ERGo_1_0_Global_SRTM_landforms
+[alos]: https://developers.google.com/earth-engine/datasets/catalog/CSP_ERGo_1_0_Global_ALOS_topoDiversity
+[et]: https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD16A2GF
+
+---
+
+## Run the analysis
+
+Start with the Earth Engine workflow below, or use the Python library if you
+already have aligned rasters. [Python library and inputs](#install-the-habitat-condition-library)
+
+### Run the South Africa example
+
+From the repository root, use Python 3.11 or newer. In the example TOML, set
+`earth_engine.project` to a project registered for Earth Engine that your
+account can use. The AOI is included. To restrict predictions to grassland,
+supply `data/grassland_mask_2018.tif` with target pixels equal to 1. To score
+the full eligible AOI, remove both `application_mask_path` and
+`application_mask_label` from `[inference]`. Paths in the TOML are relative
+to the configuration file. [Example configuration](config/south_africa_reference_condition_analysis.toml)
+
+```powershell
+python -m pip install -r requirements.txt
+earthengine authenticate
+
+$analysis = "config/south_africa_reference_condition_analysis.toml"
+$sampleName = "south_africa_reference_condition_2018_spatial_sample"
+python -m scripts.fetch_gee_raster_tiles $analysis
+python -m scripts.build_spatial_sample $analysis
+python -m scripts.fit_grassland_integrity_parameters $analysis "outputs/samples/$sampleName.parquet"
+python -m scripts.apply_reference_condition_models $analysis "outputs/integrity_parameters/$sampleName"
+```
+
+Open the `*_reference_similarity.png` in `outputs/reference_condition_inference/`
+under the analysis name. The CLI writes **departure percentile** $P_i$ to
+`*_reference_departure_percentile.tif`. Its map displays $1-P_i$. The Python
+runner writes that similarity value directly to `reference_similarity.tif`.
+
+### Install the Habitat condition library
 
 The callable runner requires Python 3.11 or newer. Install it from a checkout:
 
@@ -23,8 +243,14 @@ from nhi_terrestrial_integrity_modeling.prepared_rasters import RasterBand
 from nhi_terrestrial_integrity_modeling.habitat_training import IntegrityConfiguration
 ```
 
-The [runner's callable contract](scripts/prepared_runner.py) describes its named
-raster bands, aligned EPSG:6933 inputs, AOI, preset settings and result files.
+Pass `run_habitat_condition` named predictor and response bands on the same
+EPSG:6933 grid, a binary reference band (1 marks reference sites), a polygonal
+AOI in that CRS, the fitting settings and a new output directory. Include one
+categorical predictor and identify it by name. An optional assessment mask
+limits which pixels get predictions. The result includes paths to the
+similarity, expected-response, raw-deviation, standardized-deviation and status
+GeoTIFFs. [Parameters and return values](scripts/prepared_runner.py) · [Runnable examples](tests/test_prepared_runner.py)
+
 The five output GeoTIFFs use one compression thread by default. When a run has two
 CPUs available, pass `output_compression_threads=2` to compress its TIFF tiles
 using two threads. This per-output option takes precedence over GDAL's global
@@ -37,7 +263,7 @@ The packaging test also needs the build dependencies declared in
 [pyproject.toml](pyproject.toml) installed in the test environment. Run the tests
 with `python -m unittest discover -s tests`.
 
-## Build the original Earth Engine image
+### Build the original Earth Engine image
 
 Install the optional client with `python -m pip install ".[earth-engine]"`.
 The scientific builder returns an Earth Engine image; the calling application
@@ -56,12 +282,15 @@ with as_file(resource) as path:
 image = build_earth_engine_stack(stack)  # After the caller initializes Earth Engine.
 ```
 
-This uses the original scientific definition independently of its example AOI,
-project, cache and fitting settings. It does not open the AOI or request pixels.
-The caller chooses which bands to download; `d01` is the original computed
-reference mask, not a substitute for user-selected reference sites.
+This builds the original scientific stack independently of the example AOI,
+project, cache and fitting settings. The caller chooses which bands to download
+and supplies the reference sites for a prepared-raster run. Band `d01` contains
+the reference mask defined for the grassland example.
 
-## Cache Earth Engine raster tiles for an AOI
+<details>
+<summary>Command reference for tile caching, spatial sampling, masks, model fitting and inference</summary>
+
+### Cache Earth Engine raster tiles for an AOI
 
 Fetch an analysis-defined raster stack directly from Earth Engine without retaining a
 complete AOI-sized export. Authenticate the Earth Engine Python client once, then
@@ -132,7 +361,7 @@ analysis is run again. `computePixels` requests are interactive calls rather tha
 persistent Earth Engine batch tasks, so an in-flight request cannot be recovered
 after the process restarts.
 
-## Build a spatial sample from cached tiles
+### Build a spatial sample from cached tiles
 
 After fetching the analysis, build its model-ready sample directly from the validated
 Earth Engine tile cache:
@@ -185,7 +414,7 @@ occupancy, weight reconstruction, missingness, and verified Parquet metadata. Us
 `--no-band-report`, `--no-location-figure`, or `--no-progress` to suppress optional
 output.
 
-## Convert a numeric raster to a binary mask
+### Convert a numeric raster to a binary mask
 
 Convert one byte, integer, or floating-point raster band into a single-band 0/1
 GeoTIFF with the same width, height, CRS, transform, and pixel alignment as the
@@ -215,7 +444,7 @@ overviews:
 
 ```powershell
 python scripts/utils/raster_to_binary_mask.py `
-  D:\eolab_data\nat_semi_grassland_p\nat_semi_grassland_p_2018.tif `
+  data\nat_semi_grassland_p_2018.tif `
   outputs\masks\nat_semi_grassland_p_2018_80.tif `
   ">=80" `
   --cog
@@ -229,7 +458,7 @@ are installed. The portable Rasterio fallback reports bytes written instead. Use
 `--overwrite` to replace an existing output only after validation succeeds, and
 `--no-progress` to suppress both progress stages.
 
-## Fit ecological-response reference conditions
+### Fit ecological-response reference conditions
 
 Fit separate additive models for bands assigned the TOML `response` role. The workflow
 trains only on supplied reference rows. Each model estimates the response expected at
@@ -299,7 +528,7 @@ runnable command. The cache-backed sampler and response-model script use it for
 consistent analysis naming, equal-area spatial configuration, predictor screening, fold
 assignment, training-only imputation, weighted quantiles, and spatial-fold figures.
 
-## Apply reference-condition models to cached rasters
+### Apply reference-condition models to cached rasters
 
 Apply every final ecological-response model from one completed model run to its
 analysis AOI using the validated Earth Engine tiles selected by the TOML:
@@ -444,3 +673,5 @@ diagnostic reference-condition deviations, not grassland integrity maps. Positiv
 standardized deviation means observed is above expected. The percentile combines
 multivariate departure without assigning ecological direction, so integrity
 interpretation remains a separate modeling decision.
+
+</details>
