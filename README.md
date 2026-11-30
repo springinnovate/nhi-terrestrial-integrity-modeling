@@ -340,7 +340,7 @@ limits which pixels get predictions. The result includes paths to the
 similarity, expected-response, raw-deviation, standardized-deviation and status
 GeoTIFFs. [Parameters and return values](scripts/prepared_runner.py) · [Runnable examples](tests/test_prepared_runner.py)
 
-Pass `allow_local_validation=True` to fit compact reference sites when the configured regional blocks cannot support validation. The runner holds out smaller square patches within the reference area. For a local fit, `result.fitted.prepared_data.local_validation_block_pixels` gives the patch width in raster cells. These checks measure predictive accuracy within the reference area.
+Pass `allow_local_validation=True` when the reference sites may support fewer than the configured number of regional holdouts. For separated sites the runner tries fewer groups of whole regional blocks. It can also hold out smaller square patches within the reference area. The fitted block summary records the groups used. For smaller patches, `result.fitted.prepared_data.local_validation_block_pixels` gives the width in raster cells. These checks measure predictive accuracy within the sampled sites.
 
 Each of the five output GeoTIFFs uses one compression thread by default. Set
 `output_compression_threads=2` to use two threads per output when two CPUs are

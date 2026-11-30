@@ -368,7 +368,7 @@ class HabitatTrainingTest(unittest.TestCase):
             training.fit_habitat_condition(sample, configuration, **arguments)
 
     def test_compact_reference_pixels_calibrate_on_held_out_patches(self) -> None:
-        """Calibrate compact sites using predictions from whole held-out patches."""
+        """Calibrate compact and separated references on supported whole-block holdouts."""
         sample, configuration = _fitting_sample()
         sample = sample.loc[sample["reference_site"].eq(1)].iloc[:16].copy()
         sample["sampling_block_column"] = sample["sampling_block_row"] = 0
@@ -423,11 +423,52 @@ class HabitatTrainingTest(unittest.TestCase):
             training.fit_habitat_condition(
                 sample.iloc[:7], regional, local_validation_pixel_size_meters=500, **arguments,
             )
-        altered.loc[altered["column"] >= 2, "sampling_block_column"] = 8
+        # Spread the columns over four 2 km blocks. Five requested folds can
+        # retain the regional width by leaving one whole measured block out.
+        separated = sample.assign(column=sample["column"] * 4)
+        separated["sampling_block_column"] = separated["column"] // 2
+        fewer = training.fit_habitat_condition(
+            separated, regional, local_validation_pixel_size_meters=500, **arguments,
+        )
+        self.assertIsNone(fewer.prepared_data.local_validation_block_pixels)
+        metrics = fewer.responses["canopy_fraction"].fold_metrics
+        self.assertEqual(metrics["validation_reference_rows"].tolist(), [4] * 4)
+        self.assertEqual(metrics["training_reference_rows"].tolist(), [12] * 4)
+        blocks = fewer.prepared_data.table.groupby("validation_block_id")["spatial_fold"]
+        self.assertTrue(blocks.nunique().eq(1).all())
+
+        # A block with just one measurement can be grouped with another block.
+        sparse = separated.loc[(separated["column"] < 12) | (separated["row"] == 0)]
+        combined = training.fit_habitat_condition(
+            sparse, regional, local_validation_pixel_size_meters=500, **arguments,
+        )
+        self.assertIsNone(combined.prepared_data.local_validation_block_pixels)
+        metrics = combined.responses["canopy_fraction"].fold_metrics
+        self.assertEqual(sorted(metrics["validation_reference_rows"]), [4, 4, 5])
+
+        # Leave one distant measured pixel and a dense patch. Holding out the
+        # entire dense regional block would leave just one training pixel.
+        isolated = sample.copy()
+        isolated.loc[isolated.index[-1], "column"] += 20
+        isolated["sampling_block_column"] = isolated["column"] // 2
+        patches = training.fit_habitat_condition(
+            isolated, regional, local_validation_pixel_size_meters=500, **arguments,
+        )
+        self.assertIsNotNone(patches.prepared_data.local_validation_block_pixels)
+        metrics = patches.responses["canopy_fraction"].fold_metrics
+        self.assertEqual(metrics["validation_reference_rows"].sum(), 16)
+        self.assertGreaterEqual(metrics["validation_reference_rows"].min(), 2)
+        self.assertGreaterEqual(metrics["training_reference_rows"].min(), 6)
+
+        altered.loc[altered["column"] >= 2, "column"] += 16
+        altered["sampling_block_column"] = altered["column"] // 2
         with self.assertRaisesRegex(ValueError, "insufficient_spatial_fold_support"):
-            training.fit_habitat_condition(
-                altered, configuration, local_validation_pixel_size_meters=500, **arguments,
-            )
+            training.fit_habitat_condition(altered, configuration, **arguments)
+        two_blocks = training.fit_habitat_condition(
+            altered, configuration, local_validation_pixel_size_meters=500, **arguments,
+        )
+        metrics = two_blocks.responses["canopy_fraction"].fold_metrics
+        self.assertEqual(metrics["validation_reference_rows"].tolist(), [8, 8])
 
     def test_matches_cli_models_diagnostics_and_reference_calibration(self) -> None:
         """Fit the same table through the callable and the existing CLI workflow."""
