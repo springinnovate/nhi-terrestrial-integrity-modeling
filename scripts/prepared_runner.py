@@ -296,9 +296,11 @@ def _write_calibrated_maps(
         inference_status=output_directory / "inference_status.tif",
     )
     response_names = calibration.response_names
-    predictor_indices = [reader.band_names.index(name) for name in calibration.predictor_names]
-    status_dtype, status_nodata = inference_status_encoding(len(calibration.predictor_names))
-    response_indices = [reader.band_names.index(name) for name in response_names]
+    predictor_count = len(calibration.predictor_names)
+    prediction_band_indices = tuple(
+        reader.band_names.index(name) for name in (*calibration.predictor_names, *response_names)
+    )
+    status_dtype, status_nodata = inference_status_encoding(predictor_count)
     response_models = RasterResponseModels(calibration.response_models)
     writer_threads = str(int(output_compression_threads))
     aoi_geometry = mapping(aoi)
@@ -359,9 +361,9 @@ def _write_calibrated_maps(
                     if progress is not None:
                         progress(phase, completed, total)
                     continue
-                data = reader.read_window(source_window)
+                data = reader.read_window(source_window, band_indices=prediction_band_indices)
                 prediction = predict_raster_window(
-                    data.values[predictor_indices], data.values[response_indices],
+                    data.values[:predictor_count], data.values[predictor_count:],
                     predictor_names=calibration.predictor_names, response_names=response_names,
                     response_models=response_models, reference_rmses=calibration.reference_rmses,
                     reference_distribution=calibration.reference_distribution,

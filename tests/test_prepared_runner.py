@@ -264,6 +264,73 @@ class PreparedRunnerTests(unittest.TestCase):
                     [("Predicting raster windows", count, 10) for count in range(11)],
                 )
 
+    def test_reads_only_the_bands_and_masks_each_stage_uses(self) -> None:
+        """Keep pixels made eligible by screened responses and trace actual band reads."""
+        from rasterio.vrt import WarpedVRT
+        from scripts import prepared_rasters
+
+        rare_response = np.full_like(self.reference, -9999)
+        rare_response[8, 17] = 23
+        self.values[:4, 8, 17:19] = -9999
+        rare_predictor = np.full_like(self.reference, -9999)
+        path = self.write_raster("selected.tif", np.vstack((
+            self.values, rare_predictor[None], rare_response[None],
+        )))
+        self.predictors = (
+            RasterBand("category", path, 2), RasterBand("temperature", path, 4),
+            RasterBand("rare_predictor", path, 6),
+        )
+        self.responses = (
+            RasterBand("productivity", path, 3), RasterBand("canopy", path, 1),
+            RasterBand("rare_response", path, 7),
+        )
+        self.reference_band = RasterBand("reference", path, 5)
+        phase = None
+        reads = {}
+        original_read = prepared_rasters._read_band_values
+
+        def progress(stage, completed, total):
+            nonlocal phase
+            phase = stage
+
+        def record_read(source, index, window):
+            band = "assessment" if isinstance(source, WarpedVRT) else index
+            reads.setdefault(phase, {}).setdefault(window, []).append(band)
+            return original_read(source, index, window)
+
+        with patch.object(prepared_rasters, "_read_band_values", record_read):
+            run = self.run_model("stage-reads", self.assessment_band, progress)
+
+        self.assertEqual(run.fitted.predictor_names, ("temperature", "category"))
+        self.assertEqual(tuple(run.fitted.responses), ("productivity", "canopy"))
+        sample = run.fitted.prepared_data.table.set_index(["row", "column"])
+        # The cap exceeds each stratum's population. Every eligible pixel represents itself.
+        inside = geometry_mask(
+            [mapping(self.aoi)], out_shape=self.reference.shape, transform=self.grid, invert=True,
+        )
+        eligible = (self.values[:4] != -9999).any(axis=0) | (rare_response != -9999)
+        self.assertEqual(set(sample.index), set(zip(*np.nonzero(inside & eligible))))
+        self.assertTrue(sample["area_weight_m2"].eq(abs(self.grid.determinant)).all())
+        self.assertEqual(sample.loc[(8, 17), "rare_response"], 23)
+        self.assertTrue(sample.loc[(8, 17), ["category", "canopy"]].isna().all())
+        selected = [2, 4, 6, 3, 1, 7]
+        selection = reads["Selecting sample pixels"]
+        for bands in selection.values():
+            self.assertNotIn("assessment", bands)
+            self.assertEqual(bands[-1], 5)
+            self.assertEqual(bands[:-1], selected[:len(bands) - 1])
+        self.assertIn([2, 5], selection.values())
+        marker = next(window for window in selection if
+                      window.row_off <= 8 < window.row_off + window.height and
+                      window.col_off <= 17 < window.col_off + window.width)
+        self.assertEqual(selection[marker], selected + [5])
+        for bands in reads["Reading sample values"].values():
+            self.assertEqual(bands, selected)
+        predictions = reads["Predicting raster windows"]
+        self.assertTrue(any(window.width < 5 or window.height < 5 for window in predictions))
+        for bands in predictions.values():
+            self.assertEqual(bands, [4, 2, 3, 1, 5, "assessment"])
+
     def test_wide_stack_writes_distinct_missing_counts_and_masks(self) -> None:
         """Reopen sparse and fully observed pixels in a 257-predictor run."""
         values = np.repeat(self.values[3:4], 257, axis=0)
