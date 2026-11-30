@@ -845,6 +845,8 @@ class FittedHabitatCondition:
             responses omitted. Each includes held-out predictions and fit metrics.
         reference_distribution: Area-weighted distribution of complete reference
             departures, with response columns in the same order as ``responses``.
+        maximum_predictor_missing_fraction: Pixel eligibility cutoff used for this
+            fit. Fits created before this setting was recorded have no stored cutoff.
     """
 
     prepared_data: PreparedReferenceConditionData
@@ -852,6 +854,7 @@ class FittedHabitatCondition:
     response_coverage: pd.DataFrame
     responses: dict[str, ValidatedResponseModel]
     reference_distribution: habitat_condition.ReferenceDepartureDistribution
+    maximum_predictor_missing_fraction: float | None = None
 
 
 def fit_habitat_condition(
@@ -972,4 +975,5 @@ def fit_habitat_condition(
         response_coverage=coverage,
         responses=responses,
         reference_distribution=distribution,
+        maximum_predictor_missing_fraction=configuration.maximum_row_missing_fraction,
     )

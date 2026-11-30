@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
 from numbers import Integral
 from pathlib import Path
 import shutil
+from typing import NamedTuple
 
 import rasterio
 from rasterio.features import geometry_mask, geometry_window
@@ -16,11 +17,77 @@ from rasterio.windows import Window, transform as window_transform
 from shapely.geometry import MultiPolygon, Polygon, mapping
 
 from .habitat_condition import (
-    FLOAT_NODATA, RasterResponseModels, inference_status_encoding, predict_raster_window,
+    FLOAT_NODATA, FittedResponseModel, RasterResponseModels,
+    ReferenceDepartureDistribution, inference_status_encoding, predict_raster_window,
 )
 from .habitat_training import FittedHabitatCondition, IntegrityConfiguration, fit_habitat_condition
-from .prepared_rasters import RasterBand, open_prepared_rasters
+from .prepared_rasters import PreparedRasterReader, RasterBand, open_prepared_rasters
 from .prepared_sampling import sample_prepared_rasters
+
+
+@dataclass(frozen=True)
+class CalibratedHabitatFit:
+    """Everything needed to predict and score the originally selected raster stack.
+
+    The source names identify the original selection before screening. The fitted
+    names give the canonical predictor order and the response order shared by the
+    models, held-out error scales and reference distribution. Each response model
+    includes its learned imputation, preprocessing and regression. Treat these
+    objects as read-only. Sample tables, fold predictions, masks and source paths
+    are unnecessary for application.
+    """
+
+    source_predictor_names: tuple[str, ...]
+    source_response_names: tuple[str, ...]
+    predictor_names: tuple[str, ...]
+    response_names: tuple[str, ...]
+    response_models: tuple[FittedResponseModel, ...]
+    reference_rmses: tuple[float, ...]
+    reference_distribution: ReferenceDepartureDistribution
+    maximum_predictor_missing_fraction: float
+
+    @classmethod
+    def from_fitted(
+        cls, fitted: FittedHabitatCondition, *,
+        maximum_predictor_missing_fraction: float | None = None,
+    ) -> CalibratedHabitatFit:
+        """Extract raster prediction state from a completed scientific fit.
+
+        Supply the original missingness cutoff explicitly for an older fit that
+        predates the stored setting. A recorded cutoff must match any supplied value.
+        """
+        cutoff = fitted.maximum_predictor_missing_fraction
+        if cutoff is None:
+            cutoff = maximum_predictor_missing_fraction
+        elif (
+            maximum_predictor_missing_fraction is not None
+            and maximum_predictor_missing_fraction != cutoff
+        ):
+            raise ValueError("The missing-predictor cutoff differs from the fitted setting.")
+        if cutoff is None or not 0 <= cutoff <= 1:
+            raise ValueError("Provide the original missing-predictor cutoff between 0 and 1.")
+        return cls(
+            source_predictor_names=tuple(fitted.prepared_data.predictor_coverage["predictor"]),
+            source_response_names=tuple(fitted.response_coverage["response"]),
+            predictor_names=fitted.predictor_names,
+            response_names=tuple(fitted.responses),
+            response_models=tuple(response.model for response in fitted.responses.values()),
+            reference_rmses=tuple(
+                response.overall_metrics["weighted_rmse"] for response in fitted.responses.values()
+            ),
+            reference_distribution=fitted.reference_distribution,
+            maximum_predictor_missing_fraction=cutoff,
+        )
+
+
+class HabitatConditionMaps(NamedTuple):
+    """Paths to the primary similarity map and four diagnostic GeoTIFFs."""
+
+    reference_similarity: Path
+    expected_reference: Path
+    observed_minus_expected: Path
+    standardized_deviation: Path
+    inference_status: Path
 
 
 @dataclass(frozen=True)
@@ -130,120 +197,180 @@ def run_habitat_condition(
         raise ValueError("Select at least one predictor and one response.")
     if categorical_predictor_name is not None and categorical_predictor_name not in predictor_names:
         raise ValueError("Select the categorical band among the predictors.")
+    with _open_map_inputs(
+        (*predictor_bands, *response_bands), reference_mask, assessment_mask, aoi,
+        output_directory, window_size_pixels, output_compression_threads,
+    ) as reader:
+        samples = sample_prepared_rasters(
+            reader, aoi, block_size_meters=configuration.sampling_block_size_meters,
+            samples_per_class_per_block=samples_per_class_per_block,
+            random_seed=random_seed, tile_size_pixels=tile_size_pixels,
+            tile_origin=tile_origin, progress=progress,
+        )
+        fitted = fit_habitat_condition(
+            samples, configuration, predictor_names=predictor_names,
+            categorical_predictor_name=categorical_predictor_name,
+            response_names=response_names, covariance_shrinkage=covariance_shrinkage,
+            progress=progress,
+        )
+        maps = _write_calibrated_maps(
+            CalibratedHabitatFit.from_fitted(fitted), reader, aoi, output_directory,
+            window_size_pixels, output_compression_threads, progress,
+        )
+        return HabitatConditionRun(fitted, *maps)
+
+
+def apply_habitat_condition(
+    calibration: CalibratedHabitatFit,
+    predictor_bands: Sequence[RasterBand],
+    response_bands: Sequence[RasterBand],
+    reference_mask: RasterBand,
+    aoi: Polygon | MultiPolygon,
+    output_directory: Path,
+    *,
+    window_size_pixels: int,
+    assessment_mask: RasterBand | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
+    output_compression_threads: int = 1,
+) -> HabitatConditionMaps:
+    """Write all five maps using the calibration from a previous fit.
+
+    Supply the same ordered predictor and response selections used for fitting,
+    including any bands the model screened out. Only the assessment mask and
+    output settings may change. The caller is responsible for matching input
+    revisions, grid, AOI, reference sites, sampling settings and scientific
+    version to the original run. Names and their order are checked here; the
+    raster reader enforces the same alignment contract as for a fresh run.
+
+    Output directory ownership, cancellation and raster encodings follow
+    run_habitat_condition. Progress reports prediction windows. The calibrated
+    models, held-out error scales and reference distribution are reused directly.
+    """
+    if tuple(band.name for band in predictor_bands) != calibration.source_predictor_names:
+        raise ValueError("Predictor bands must match the names and order selected for the fit.")
+    if tuple(band.name for band in response_bands) != calibration.source_response_names:
+        raise ValueError("Response bands must match the names and order selected for the fit.")
+    with _open_map_inputs(
+        (*predictor_bands, *response_bands), reference_mask, assessment_mask, aoi,
+        output_directory, window_size_pixels, output_compression_threads,
+    ) as reader:
+        return _write_calibrated_maps(
+            calibration, reader, aoi, output_directory,
+            window_size_pixels, output_compression_threads, progress,
+        )
+
+
+@contextmanager
+def _open_map_inputs(
+    bands: Sequence[RasterBand], reference_mask: RasterBand, assessment_mask: RasterBand | None,
+    aoi: Polygon | MultiPolygon, output_directory: Path,
+    window_size_pixels: int, output_compression_threads: int,
+) -> Iterator[PreparedRasterReader]:
+    """Open the prepared inputs and own a new output directory until all maps succeed."""
     if window_size_pixels <= 0:
         raise ValueError("Prediction window size must be positive.")
-
     if not isinstance(output_compression_threads, Integral) or output_compression_threads not in (1, 2):
         raise ValueError("Output compression threads must be 1 or 2.")
-    writer_threads = str(int(output_compression_threads))
+    if aoi.is_empty or not aoi.is_valid:
+        raise ValueError("The AOI must be a valid, nonempty polygon.")
     output_directory.mkdir()
     try:
-        with open_prepared_rasters(
-            (*predictor_bands, *response_bands), reference_mask, assessment_mask,
-        ) as reader:
-            samples = sample_prepared_rasters(
-                reader, aoi, block_size_meters=configuration.sampling_block_size_meters,
-                samples_per_class_per_block=samples_per_class_per_block,
-                random_seed=random_seed, tile_size_pixels=tile_size_pixels,
-                tile_origin=tile_origin, progress=progress,
-            )
-            fitted = fit_habitat_condition(
-                samples, configuration, predictor_names=predictor_names,
-                categorical_predictor_name=categorical_predictor_name,
-                response_names=response_names, covariance_shrinkage=covariance_shrinkage,
-                progress=progress,
-            )
-            result = HabitatConditionRun(
-                fitted=fitted,
-                reference_similarity=output_directory / "reference_similarity.tif",
-                expected_reference=output_directory / "expected_reference.tif",
-                observed_minus_expected=output_directory / "observed_minus_expected.tif",
-                standardized_deviation=output_directory / "standardized_deviation.tif",
-                inference_status=output_directory / "inference_status.tif",
-            )
-            response_names = tuple(fitted.responses)
-            predictor_indices = [reader.band_names.index(name) for name in fitted.predictor_names]
-            status_dtype, status_nodata = inference_status_encoding(len(fitted.predictor_names))
-            response_indices = [reader.band_names.index(name) for name in response_names]
-            response_models = RasterResponseModels(
-                tuple(response.model for response in fitted.responses.values())
-            )
-            reference_rmses = tuple(
-                response.overall_metrics["weighted_rmse"] for response in fitted.responses.values()
-            )
-            aoi_geometry = mapping(aoi)
-            crop = geometry_window(reader, [aoi_geometry])
-            width, height = int(crop.width), int(crop.height)
-            total = math.ceil(width / window_size_pixels) * math.ceil(height / window_size_pixels)
-            phase = "Predicting raster windows"
-            if progress is not None:
-                progress(phase, 0, total)
-            with ExitStack() as outputs:
-                writers = []
-                for path, descriptions, is_status in (
-                    (result.reference_similarity, ("Reference similarity",), False),
-                    (result.expected_reference, response_names, False),
-                    (result.observed_minus_expected, response_names, False),
-                    (result.standardized_deviation, response_names, False),
-                    (result.inference_status, ("Prediction status", "Missing predictor count"), True),
-                ):
-                    destination = outputs.enter_context(rasterio.open(
-                        path, "w", driver="GTiff", width=width, height=height,
-                        count=len(descriptions), dtype=status_dtype if is_status else "float32",
-                        nodata=status_nodata if is_status else FLOAT_NODATA,
-                        crs=reader.crs, transform=window_transform(crop, reader.transform),
-                        compress="deflate", predictor=2 if is_status else 3,
-                        tiled=True, blockxsize=256, blockysize=256, interleave="band",
-                        BIGTIFF="IF_SAFER", NUM_THREADS=writer_threads,
-                    ))
-                    destination.descriptions = descriptions
-                    writers.append(destination)
-                similarity, expected, departure, standardized, status = writers
-                similarity.update_tags(
-                    interpretation="1 - reference departure percentile; higher is more reference-like",
-                    reference_pixels="nodata", value_minimum="0", value_maximum="1",
-                )
-                status.update_tags(
-                    status_0="outside assessment", status_1="insufficient predictors",
-                    status_2="predicted", **{f"status_{status_nodata}": "outside AOI"},
-                )
-                completed = 0
-                for row in range(0, height, window_size_pixels):
-                    for column in range(0, width, window_size_pixels):
-                        destination_window = Window(
-                            column, row, min(window_size_pixels, width - column),
-                            min(window_size_pixels, height - row),
-                        )
-                        source_window = Window(
-                            crop.col_off + column, crop.row_off + row,
-                            destination_window.width, destination_window.height,
-                        )
-                        data = reader.read_window(source_window)
-                        inside = geometry_mask(
-                            [aoi_geometry], out_shape=data.reference_mask.shape,
-                            transform=data.transform, invert=True,
-                        )
-                        prediction = predict_raster_window(
-                            data.values[predictor_indices], data.values[response_indices],
-                            predictor_names=fitted.predictor_names, response_names=response_names,
-                            response_models=response_models, reference_rmses=reference_rmses,
-                            reference_distribution=fitted.reference_distribution,
-                            aoi_pixel_mask=inside, reference_pixel_mask=inside & data.reference_mask,
-                            assessment_pixel_mask=data.assessment_mask,
-                            maximum_predictor_missing_fraction=configuration.maximum_row_missing_fraction,
-                        )
-                        scores = prediction.departure_percentile.copy()
-                        defined = scores != FLOAT_NODATA
-                        scores[defined] = 1.0 - scores[defined]
-                        similarity.write(scores, 1, window=destination_window)
-                        expected.write(prediction.expected_reference, window=destination_window)
-                        departure.write(prediction.observed_minus_expected, window=destination_window)
-                        standardized.write(prediction.standardized_deviation, window=destination_window)
-                        status.write(prediction.inference_status, window=destination_window)
-                        completed += 1
-                        if progress is not None:
-                            progress(phase, completed, total)
-            return result
+        with open_prepared_rasters(bands, reference_mask, assessment_mask) as reader:
+            yield reader
     except BaseException:
         shutil.rmtree(output_directory)
         raise
+
+
+def _write_calibrated_maps(
+    calibration: CalibratedHabitatFit, reader: PreparedRasterReader,
+    aoi: Polygon | MultiPolygon, output_directory: Path, window_size_pixels: int,
+    output_compression_threads: int, progress: Callable[[str, int, int], None] | None,
+) -> HabitatConditionMaps:
+    """Apply one fit in source-aligned windows through the common numerical and TIFF writers."""
+    result = HabitatConditionMaps(
+        reference_similarity=output_directory / "reference_similarity.tif",
+        expected_reference=output_directory / "expected_reference.tif",
+        observed_minus_expected=output_directory / "observed_minus_expected.tif",
+        standardized_deviation=output_directory / "standardized_deviation.tif",
+        inference_status=output_directory / "inference_status.tif",
+    )
+    response_names = calibration.response_names
+    predictor_indices = [reader.band_names.index(name) for name in calibration.predictor_names]
+    status_dtype, status_nodata = inference_status_encoding(len(calibration.predictor_names))
+    response_indices = [reader.band_names.index(name) for name in response_names]
+    response_models = RasterResponseModels(calibration.response_models)
+    writer_threads = str(int(output_compression_threads))
+    aoi_geometry = mapping(aoi)
+    crop = geometry_window(reader, [aoi_geometry])
+    width, height = int(crop.width), int(crop.height)
+    total = math.ceil(width / window_size_pixels) * math.ceil(height / window_size_pixels)
+    phase = "Predicting raster windows"
+    if progress is not None:
+        progress(phase, 0, total)
+    with ExitStack() as outputs:
+        writers = []
+        for path, descriptions, is_status in (
+            (result.reference_similarity, ("Reference similarity",), False),
+            (result.expected_reference, response_names, False),
+            (result.observed_minus_expected, response_names, False),
+            (result.standardized_deviation, response_names, False),
+            (result.inference_status, ("Prediction status", "Missing predictor count"), True),
+        ):
+            destination = outputs.enter_context(rasterio.open(
+                path, "w", driver="GTiff", width=width, height=height,
+                count=len(descriptions), dtype=status_dtype if is_status else "float32",
+                nodata=status_nodata if is_status else FLOAT_NODATA,
+                crs=reader.crs, transform=window_transform(crop, reader.transform),
+                compress="deflate", predictor=2 if is_status else 3,
+                tiled=True, blockxsize=256, blockysize=256, interleave="band",
+                BIGTIFF="IF_SAFER", NUM_THREADS=writer_threads,
+            ))
+            destination.descriptions = descriptions
+            writers.append(destination)
+        similarity, expected, departure, standardized, status = writers
+        similarity.update_tags(
+            interpretation="1 - reference departure percentile; higher is more reference-like",
+            reference_pixels="nodata", value_minimum="0", value_maximum="1",
+        )
+        status.update_tags(
+            status_0="outside assessment", status_1="insufficient predictors",
+            status_2="predicted", **{f"status_{status_nodata}": "outside AOI"},
+        )
+        completed = 0
+        for row in range(0, height, window_size_pixels):
+            for column in range(0, width, window_size_pixels):
+                destination_window = Window(
+                    column, row, min(window_size_pixels, width - column),
+                    min(window_size_pixels, height - row),
+                )
+                source_window = Window(
+                    crop.col_off + column, crop.row_off + row,
+                    destination_window.width, destination_window.height,
+                )
+                data = reader.read_window(source_window)
+                inside = geometry_mask(
+                    [aoi_geometry], out_shape=data.reference_mask.shape,
+                    transform=data.transform, invert=True,
+                )
+                prediction = predict_raster_window(
+                    data.values[predictor_indices], data.values[response_indices],
+                    predictor_names=calibration.predictor_names, response_names=response_names,
+                    response_models=response_models, reference_rmses=calibration.reference_rmses,
+                    reference_distribution=calibration.reference_distribution,
+                    aoi_pixel_mask=inside, reference_pixel_mask=inside & data.reference_mask,
+                    assessment_pixel_mask=data.assessment_mask,
+                    maximum_predictor_missing_fraction=calibration.maximum_predictor_missing_fraction,
+                )
+                scores = prediction.departure_percentile.copy()
+                defined = scores != FLOAT_NODATA
+                scores[defined] = 1.0 - scores[defined]
+                similarity.write(scores, 1, window=destination_window)
+                expected.write(prediction.expected_reference, window=destination_window)
+                departure.write(prediction.observed_minus_expected, window=destination_window)
+                standardized.write(prediction.standardized_deviation, window=destination_window)
+                status.write(prediction.inference_status, window=destination_window)
+                completed += 1
+                if progress is not None:
+                    progress(phase, completed, total)
+    return result

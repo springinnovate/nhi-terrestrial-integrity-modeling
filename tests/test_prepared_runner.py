@@ -19,7 +19,7 @@ from rasterio.features import geometry_mask
 from shapely.affinity import affine_transform
 from shapely.geometry import box, mapping
 
-from scripts import habitat_condition
+from scripts import habitat_condition, prepared_runner
 from scripts.habitat_training import IntegrityConfiguration
 from scripts.prepared_rasters import RasterBand
 from scripts.prepared_runner import HabitatConditionRun, run_habitat_condition
@@ -292,22 +292,7 @@ class PreparedRunnerTests(unittest.TestCase):
             )
             results.append(result)
 
-        for name in (
-            "reference_similarity",
-            "expected_reference",
-            "observed_minus_expected",
-            "standardized_deviation",
-            "inference_status",
-        ):
-            with (
-                rasterio.open(getattr(results[0], name)) as first,
-                rasterio.open(getattr(results[1], name)) as second,
-            ):
-                self.assertEqual(first.profile, second.profile)
-                self.assertEqual(first.descriptions, second.descriptions)
-                self.assertEqual(first.tags(), second.tags())
-                np.testing.assert_array_equal(first.read(), second.read())
-                np.testing.assert_array_equal(first.read_masks(), second.read_masks())
+        self.assert_same_maps(*results)
 
         for unsupported in (0, 3):
             with (
@@ -351,6 +336,93 @@ class PreparedRunnerTests(unittest.TestCase):
         rerun = self.run_model("cancelled")
         with rasterio.open(rerun.reference_similarity) as source:
             self.assertGreater(source.read(1, masked=True).count(), 0)
+        calibration = prepared_runner.CalibratedHabitatFit.from_fitted(rerun.fitted)
+        with self.assertRaisesRegex(InterruptedError, "cancel this run"):
+            prepared_runner.apply_habitat_condition(
+                calibration, self.predictors, self.responses, self.reference_band,
+                self.aoi, self.directory / "cancelled-apply", window_size_pixels=5,
+                assessment_mask=self.assessment_band, progress=cancel,
+            )
+        self.assertFalse((self.directory / "cancelled-apply").exists())
+        self.assertTrue(rerun.reference_similarity.exists())
+
+    def assert_same_maps(
+        self, first_run: HabitatConditionRun,
+        second_run: HabitatConditionRun | prepared_runner.HabitatConditionMaps,
+    ) -> None:
+        """Compare the five rasters' grids, semantics, masks and all stored values."""
+        for name in (
+            "reference_similarity", "expected_reference", "observed_minus_expected",
+            "standardized_deviation", "inference_status",
+        ):
+            with (
+                self.subTest(output=name),
+                rasterio.open(getattr(first_run, name)) as first,
+                rasterio.open(getattr(second_run, name)) as second,
+            ):
+                self.assertEqual(first.profile, second.profile)
+                self.assertEqual(first.descriptions, second.descriptions)
+                self.assertEqual(first.tags(), second.tags())
+                np.testing.assert_array_equal(first.read(), second.read())
+                np.testing.assert_array_equal(first.read_masks(), second.read_masks())
+
+    def test_reuses_calibration_for_smaller_and_larger_masks(self) -> None:
+        """Apply one screened fit with two target masks and compare to fresh runs."""
+        screened = self.write_raster("screened.tif", np.stack((
+            np.full_like(self.reference, -9999), np.ones_like(self.reference),
+        )))
+        self.predictors += (RasterBand("missing", screened, 1),)
+        self.responses += (RasterBand("constant", screened, 2),)
+        original = self.run_model("original", self.assessment_band)
+        calibration = prepared_runner.CalibratedHabitatFit.from_fitted(original.fitted)
+        with self.assertRaisesRegex(ValueError, "differs from the fitted setting"):
+            prepared_runner.CalibratedHabitatFit.from_fitted(
+                original.fitted, maximum_predictor_missing_fraction=0.25,
+            )
+        older_fit = replace(original.fitted, maximum_predictor_missing_fraction=None)
+        with self.assertRaisesRegex(ValueError, "original missing-predictor cutoff"):
+            prepared_runner.CalibratedHabitatFit.from_fitted(older_fit)
+        restored = prepared_runner.CalibratedHabitatFit.from_fitted(
+            older_fit, maximum_predictor_missing_fraction=self.configuration.maximum_row_missing_fraction,
+        )
+        self.assertEqual(
+            restored.maximum_predictor_missing_fraction, calibration.maximum_predictor_missing_fraction,
+        )
+        self.assertEqual(calibration.predictor_names, ("temperature", "category"))
+        self.assertEqual(calibration.response_names, ("productivity", "canopy"))
+        smaller = self.assessment.copy()
+        smaller[:, 12:] = 0
+        masks = (smaller, np.ones_like(self.reference))
+        valid_scores = []
+        for number, values in enumerate(masks):
+            mask = RasterBand("assessment", self.write_raster(f"mask-{number}.tif", values[None]))
+            fresh = self.run_model(f"fresh-{number}", mask)
+            events = []
+            with (
+                patch.object(prepared_runner, "sample_prepared_rasters", side_effect=AssertionError("sampled")),
+                patch.object(prepared_runner, "fit_habitat_condition", side_effect=AssertionError("refitted")),
+            ):
+                applied = prepared_runner.apply_habitat_condition(
+                    calibration, self.predictors, self.responses, self.reference_band,
+                    self.aoi, self.directory / f"applied-{number}", window_size_pixels=5,
+                    assessment_mask=mask, progress=lambda *event: events.append(event),
+                )
+            self.assert_same_maps(fresh, applied)
+            self.assertEqual(events, [("Predicting raster windows", i, 10) for i in range(11)])
+            with rasterio.open(applied.reference_similarity) as src:
+                valid_scores.append(src.read_masks(1) != 0)
+        self.assertTrue(valid_scores[0].any())
+        self.assertTrue((valid_scores[0] <= valid_scores[1]).all())
+        self.assertTrue((valid_scores[1] & ~valid_scores[0]).any())
+        for predictors, responses in (
+            (self.predictors[::-1], self.responses), (self.predictors, self.responses[::-1]),
+        ):
+            with self.assertRaisesRegex(ValueError, "order"):
+                prepared_runner.apply_habitat_condition(
+                    calibration, predictors, responses, self.reference_band,
+                    self.aoi, self.directory / "mismatch", window_size_pixels=5,
+                )
+            self.assertFalse((self.directory / "mismatch").exists())
 
     def test_refusing_existing_output_preserves_its_contents(self) -> None:
         """Keep pre-existing files outside the runner's cleanup ownership."""

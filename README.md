@@ -345,6 +345,28 @@ Each of the five output GeoTIFFs uses one compression thread by default. Set
 available. This setting overrides GDAL's global thread count for these files.
 Allow for the total CPU demand when running simultaneous jobs.
 
+When only the assessment mask changes, use the fit from a completed run to
+produce all five maps for the new mask. The calibration holds the learned
+predictor transformations, response regressions, held-out error scales,
+reference distribution and missingness cutoff.
+
+```python
+from nhi_terrestrial_integrity_modeling.prepared_runner import (
+    CalibratedHabitatFit, apply_habitat_condition,
+)
+
+calibration = CalibratedHabitatFit.from_fitted(run.fitted)
+maps = apply_habitat_condition(
+    calibration, predictor_bands, response_bands, reference_mask, aoi,
+    new_output_directory, assessment_mask=new_mask, window_size_pixels=256,
+)
+```
+
+Pass the original band selections in the same order, including screened-out
+bands. The caller matches the input revisions, reference sites, AOI, grid,
+sampling settings and scientific revision to the fit. It also owns retention
+and access to the calibration.
+
 The packaging test also needs the build dependencies declared in
 [pyproject.toml](pyproject.toml) installed in the test environment. Run the tests
 with `python -m unittest discover -s tests`.
