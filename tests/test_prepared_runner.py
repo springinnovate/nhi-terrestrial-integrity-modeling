@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 import subprocess
 import sys
@@ -235,6 +235,35 @@ class PreparedRunnerTests(unittest.TestCase):
                     [event for event in events if event[0] == "Predicting raster windows"],
                     [("Predicting raster windows", count, 10) for count in range(11)],
                 )
+
+    def test_wide_stack_writes_distinct_missing_counts_and_masks(self) -> None:
+        """Reopen sparse and fully observed pixels in a 257-predictor run."""
+        values = np.repeat(self.values[3:4], 257, axis=0)
+        for column, missing in zip((9, 10, 11), (254, 255, 256), strict=True):
+            values[:missing, 6, column] = -9999
+        path = self.write_raster("wide.tif", values)
+        predictors = tuple(RasterBand(f"predictor_{i}", path, i + 1) for i in range(257))
+        run = run_habitat_condition(
+            predictors, self.responses, self.reference_band, self.aoi,
+            self.directory / "wide", replace(self.configuration, maximum_row_missing_fraction=.2),
+            samples_per_class_per_block=100, random_seed=17, tile_size_pixels=24,
+            window_size_pixels=24, covariance_shrinkage=.1, assessment_mask=self.assessment_band,
+        )
+        self.assertEqual(len(run.fitted.predictor_names), 257)
+        # Three sparse pixels, a fully observed pixel and one outside assessment.
+        locations = [self.grid * (column + .5, 6.5) for column in (9, 10, 11, 12, 4)]
+        with rasterio.open(run.reference_similarity) as source:
+            scores = np.ma.vstack(list(source.sample(locations, masked=True)))
+            self.assertEqual(
+                np.ma.getmaskarray(scores)[:, 0].tolist(), [True, True, True, False, True]
+            )
+        with rasterio.open(run.inference_status) as source:
+            diagnostics = np.ma.vstack(list(source.sample(locations, masked=True)))
+            self.assertEqual(diagnostics[:, 0].tolist(), [1, 1, 1, 2, 0])
+            self.assertEqual(diagnostics[:, 1].tolist(), [254, 255, 256, 0, None])
+            self.assertEqual(source.dtypes, ("uint16", "uint16"))
+            self.assertEqual(source.nodata, 65535)
+            self.assertEqual(source.tags()["status_65535"], "outside AOI")
 
     def test_bounds_compression_for_all_five_complete_lossless_outputs(self) -> None:
         """Respect each run's CPU budget and reopen equivalent masked, ordered TIFFs."""

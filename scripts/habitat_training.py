@@ -313,11 +313,12 @@ def prepare_reference_condition_data(
         sample_table,
         configuration,
     )
+    count_dtype = np.int16 if len(retained_predictor_names) <= np.iinfo(np.int16).max else np.intp
     prepared_table["imputed_predictor_count"] = (
         prepared_table[list(retained_predictor_names)]
         .isna()
         .sum(axis=1)
-        .astype(np.int16)
+        .astype(count_dtype)
     )
     prepared_table["missing_predictor_fraction"] = prepared_table[
         "imputed_predictor_count"

@@ -1821,6 +1821,7 @@ def output_artifacts_are_compatible(
     artifact_paths: InferenceArtifactPaths,
     output_grid: InferenceOutputGrid,
     response_count: int,
+    status_encoding: tuple[str, int] = ("uint8", habitat_condition.STATUS_NODATA),
 ) -> bool:
     """Check whether existing rasters can safely resume tile writes.
 
@@ -1828,21 +1829,23 @@ def output_artifacts_are_compatible(
         artifact_paths: Expected inference artifact paths.
         output_grid: Required stitched raster grid.
         response_count: Number of fitted ecological responses.
+        status_encoding: Expected raster dtype and NoData for the retained predictors.
 
     Returns:
         Whether all five raster artifacts have compatible dimensions, CRS,
-        transform, band count, and data type.
+        transform, band count, data type, and NoData.
     """
 
+    float_encoding = ("float32", habitat_condition.FLOAT_NODATA)
     expected_layouts = (
-        (artifact_paths.expected_reference, response_count, "float32"),
-        (artifact_paths.observed_minus_expected, response_count, "float32"),
-        (artifact_paths.standardized_deviation, response_count, "float32"),
-        (artifact_paths.departure_percentile, 1, "float32"),
-        (artifact_paths.inference_status, 2, "uint8"),
+        (artifact_paths.expected_reference, response_count, *float_encoding),
+        (artifact_paths.observed_minus_expected, response_count, *float_encoding),
+        (artifact_paths.standardized_deviation, response_count, *float_encoding),
+        (artifact_paths.departure_percentile, 1, *float_encoding),
+        (artifact_paths.inference_status, 2, *status_encoding),
     )
     try:
-        for raster_path, expected_band_count, expected_dtype in expected_layouts:
+        for raster_path, expected_band_count, expected_dtype, expected_nodata in expected_layouts:
             with rasterio.open(raster_path) as source:
                 if (
                     source.width != output_grid.width
@@ -1851,6 +1854,7 @@ def output_artifacts_are_compatible(
                     or source.crs != output_grid.crs
                     or not source.transform.almost_equals(output_grid.transform)
                     or any(dtype != expected_dtype for dtype in source.dtypes)
+                    or source.nodata != expected_nodata
                 ):
                     return False
     except (OSError, rasterio.errors.RasterioError):
@@ -2292,6 +2296,7 @@ def write_inference_tiles(
     required_band_indices.append(configured_band_indices[reference_band_name])
     predictor_count = len(predictor_names)
     reference_band_offset = len(required_band_names)
+    status_dtype, status_nodata = habitat_condition.inference_status_encoding(predictor_count)
 
     checkpoint_metadata: dict[str, object] = {}
     if artifact_paths.checkpoint.is_file():
@@ -2310,6 +2315,7 @@ def write_inference_tiles(
             artifact_paths,
             output_grid,
             len(response_models),
+            (status_dtype, status_nodata),
         )
     )
     completed_tile_ids = (
@@ -2350,8 +2356,8 @@ def write_inference_tiles(
     status_profile = {
         **float_profile,
         "count": 2,
-        "dtype": "uint8",
-        "nodata": habitat_condition.STATUS_NODATA,
+        "dtype": status_dtype,
+        "nodata": status_nodata,
         "predictor": 2,
     }
     percentile_profile = {**float_profile, "count": 1}

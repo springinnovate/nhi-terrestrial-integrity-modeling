@@ -681,6 +681,13 @@ target, status 1 exceeds the training missingness threshold, and status 2 receiv
 model predictions. Pixels within the threshold use the final reference-training
 imputation values stored in each model.
 
+Both the cached-tile CLI and the prepared-raster runner choose the status TIFF
+type from the number of fitted predictors. For up to 254 predictors, both
+bands use `uint8` with NoData 255. Wider stacks use `uint16` or `uint32` with
+the largest value of that type reserved for NoData. Counts that can fill a
+`uint32` use `int64` with NoData −1. Read the raster's NoData metadata or its
+mask to distinguish a valid count of 255 from a pixel outside assessment.
+
 The mean-absolute-deviation PNG provides a response-count-independent diagnostic.
 For each source pixel with every modeled response defined, it calculates
 `mean(abs(z_j))` across responses. It then reduces the result to at most 700 display
