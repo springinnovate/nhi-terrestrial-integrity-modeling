@@ -890,12 +890,12 @@ class FittedHabitatCondition:
     maximum_predictor_missing_fraction: float | None = None
 
 
-def _validation_grids(
+def _validation_designs(
     prepared: PreparedReferenceConditionData,
     configuration: IntegrityConfiguration,
     local_validation_pixel_size_meters: float | None,
-) -> Iterator[PreparedReferenceConditionData]:
-    """Try regional blocks first, then smaller whole patches for clustered raster references.
+) -> Iterator[tuple[PreparedReferenceConditionData, IntegrityConfiguration]]:
+    """Choose spatial block widths and fold counts to test on the measured references.
 
     Args:
         prepared: Original regional blocks and predictor-screened sample.
@@ -904,12 +904,13 @@ def _validation_grids(
             fixed regional validation. Local grids use the sampled row and column.
 
     Yields:
-        The original design, followed by square raster blocks with successively
-        halved sides down to one pixel. The local grid starts at the top-left
-        reference extent so shifting the raster crop preserves patch membership.
-        References may straddle the edge or corner of neighboring regional blocks.
+        The configured design first. For spread-out sites, also try fewer
+        whole regional holdouts before splitting blocks. For a compact area
+        straddling a regional boundary, keep the existing local patch design.
+        Raster patches start at the top-left reference extent and halve down
+        to one pixel. Each design is paired with its screening configuration.
     """
-    yield prepared
+    yield prepared, configuration
     if local_validation_pixel_size_meters is None:
         return
     table = prepared.table
@@ -918,7 +919,9 @@ def _validation_grids(
         return
     regional = reference[["validation_block_column", "validation_block_row"]]
     if (regional.max() - regional.min()).max() > 1:
-        return
+        maximum_folds = min(configuration.fold_count - 1, reference["validation_block_id"].nunique())
+        for fold_count in range(maximum_folds, 1, -1):
+            yield prepared, replace(configuration, fold_count=fold_count)
     pixels = reference[["row", "column"]]
     origin = pixels.min()
     # A local block must be smaller than the regional width and split the sites.
@@ -934,7 +937,7 @@ def _validation_grids(
         grouped, blocks = _group_validation_blocks(table, columns // width, rows // width)
         yield replace(
             prepared, table=grouped, block_summary=blocks, local_validation_block_pixels=width,
-        )
+        ), configuration
 
 
 def _screen_reference_folds(
@@ -950,7 +953,7 @@ def _screen_reference_folds(
         response_names: Requested responses in fitting order.
         configuration: Required fold count, block width and screening thresholds.
         local_validation_pixel_size_meters: Input pixel size when local spatial
-            validation is allowed for clustered sites, or None for regional folds.
+            validation is allowed, or None for fixed regional folds.
 
     Returns:
         The original design and coverage whenever any response can be fitted.
@@ -993,10 +996,10 @@ def _screen_reference_folds(
             f"{max(2, configuration.spline_knot_count)} outside it for training. "
             "Include more reference pixels with measurements in different patches. "
         )
-        for design in _validation_grids(
+        for design, fold_configuration in _validation_designs(
             prepared, configuration, local_validation_pixel_size_meters,
         ):
-            supported = _try_measured_folds(design, candidates, response_names, configuration)
+            supported = _try_measured_folds(design, candidates, response_names, fold_configuration)
             if supported is not None:
                 return supported
     elif local_validation_pixel_size_meters is not None:
@@ -1083,8 +1086,9 @@ def fit_habitat_condition(
     Screen the requested responses and fit them on one shared set of spatial
     folds. If all responses fail the original assignment, measured reference
     area can rebalance whole blocks at the requested validation scale. A caller
-    supplying a raster pixel size also permits smaller held-out patches for
-    compact sites. Their diagnostics describe prediction within the reference area.
+    supplying a raster pixel size also permits fewer regional holdouts for
+    separated sites and smaller raster patches when needed. The resulting
+    diagnostics describe prediction at the supported spatial scale.
     Calibrate the combined departure distribution from reference rows with finite
     held-out standardized residuals for every fitted response. Background rows
     influence predictor coverage but never train a response or its distribution.
@@ -1108,7 +1112,7 @@ def fit_habitat_condition(
             to cancel between fits; no background work is started.
         local_validation_pixel_size_meters: Longest side of an input raster cell
             in meters. Supply it and the sampled raster row and column to allow
-            locally held-out patches when regional validation fails. None keeps
+            fewer regional groups or smaller patches when validation fails. None keeps
             the configured regional validation design.
 
     Returns:

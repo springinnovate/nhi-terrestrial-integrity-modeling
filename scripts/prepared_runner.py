@@ -183,9 +183,10 @@ def run_habitat_condition(
         prediction_workers: Use 1 (default) for serial calculation or 2 for a
             job with two CPUs and one inner BLAS thread. The calling thread
             reads inputs, writes rasters and reports progress in window order.
-        allow_local_validation: When clustered references cannot support regional
-            validation, test predictions on smaller held-out patches of the same
-            sampled raster. The fit records the local block side in pixels.
+        allow_local_validation: When the requested regional folds lack support,
+            allow fewer whole regional holdouts for separated sites or smaller
+            raster patches. The fitted block summary records the actual folds.
+            For a smaller patch, the fit also records its side in raster pixels.
 
     Returns:
         Five completed GeoTIFF paths and the existing fitted result. The output grid
