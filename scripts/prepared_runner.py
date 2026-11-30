@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 import math
 from numbers import Integral
 from pathlib import Path
@@ -17,7 +20,7 @@ from rasterio.windows import Window, transform as window_transform
 from shapely.geometry import MultiPolygon, Polygon, mapping
 
 from .habitat_condition import (
-    FLOAT_NODATA, FittedResponseModel, RasterResponseModels,
+    FLOAT_NODATA, FittedResponseModel, RasterResponseModels, RasterWindowPrediction,
     ReferenceDepartureDistribution, inference_status_encoding, predict_raster_window,
 )
 from .habitat_training import FittedHabitatCondition, IntegrityConfiguration, fit_habitat_condition
@@ -138,6 +141,7 @@ def run_habitat_condition(
     assessment_mask: RasterBand | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     output_compression_threads: int = 1,
+    prediction_workers: int = 1,
 ) -> HabitatConditionRun:
     """Fit reference-site responses and write Habitat condition maps for an AOI.
 
@@ -175,6 +179,9 @@ def run_habitat_condition(
             shares an unspecified allocation. Pass 2 when the caller grants this
             job capacity for parallel lossless TIFF compression. This setting
             applies only to the five output writers.
+        prediction_workers: Use 1 (default) for serial calculation or 2 for a
+            job with two CPUs and one inner BLAS thread. The calling thread
+            reads inputs, writes rasters and reports progress in window order.
 
     Returns:
         Five completed GeoTIFF paths and the existing fitted result. The output grid
@@ -199,7 +206,7 @@ def run_habitat_condition(
         raise ValueError("Select the categorical band among the predictors.")
     with _open_map_inputs(
         (*predictor_bands, *response_bands), reference_mask, assessment_mask, aoi,
-        output_directory, window_size_pixels, output_compression_threads,
+        output_directory, window_size_pixels, output_compression_threads, prediction_workers,
     ) as reader:
         samples = sample_prepared_rasters(
             reader, aoi, block_size_meters=configuration.sampling_block_size_meters,
@@ -215,7 +222,7 @@ def run_habitat_condition(
         )
         maps = _write_calibrated_maps(
             CalibratedHabitatFit.from_fitted(fitted), reader, aoi, output_directory,
-            window_size_pixels, output_compression_threads, progress,
+            window_size_pixels, output_compression_threads, prediction_workers, progress,
         )
         return HabitatConditionRun(fitted, *maps)
 
@@ -232,6 +239,7 @@ def apply_habitat_condition(
     assessment_mask: RasterBand | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     output_compression_threads: int = 1,
+    prediction_workers: int = 1,
 ) -> HabitatConditionMaps:
     """Write all five maps using the calibration from a previous fit.
 
@@ -245,6 +253,7 @@ def apply_habitat_condition(
     Output directory ownership, cancellation and raster encodings follow
     run_habitat_condition. Progress reports prediction windows. The calibrated
     models, held-out error scales and reference distribution are reused directly.
+    prediction_workers uses the same one- or two-worker budget as a fresh run.
     """
     if tuple(band.name for band in predictor_bands) != calibration.source_predictor_names:
         raise ValueError("Predictor bands must match the names and order selected for the fit.")
@@ -252,11 +261,11 @@ def apply_habitat_condition(
         raise ValueError("Response bands must match the names and order selected for the fit.")
     with _open_map_inputs(
         (*predictor_bands, *response_bands), reference_mask, assessment_mask, aoi,
-        output_directory, window_size_pixels, output_compression_threads,
+        output_directory, window_size_pixels, output_compression_threads, prediction_workers,
     ) as reader:
         return _write_calibrated_maps(
             calibration, reader, aoi, output_directory,
-            window_size_pixels, output_compression_threads, progress,
+            window_size_pixels, output_compression_threads, prediction_workers, progress,
         )
 
 
@@ -264,7 +273,7 @@ def apply_habitat_condition(
 def _open_map_inputs(
     bands: Sequence[RasterBand], reference_mask: RasterBand, assessment_mask: RasterBand | None,
     aoi: Polygon | MultiPolygon, output_directory: Path,
-    window_size_pixels: int, output_compression_threads: int,
+    window_size_pixels: int, output_compression_threads: int, prediction_workers: int,
 ) -> Iterator[PreparedRasterReader]:
     """Open the prepared inputs and own a new output directory until all maps succeed."""
     if window_size_pixels <= 0:
@@ -273,6 +282,9 @@ def _open_map_inputs(
         raise ValueError("Output compression threads must be 1 or 2.")
     if aoi.is_empty or not aoi.is_valid:
         raise ValueError("The AOI must be a valid, nonempty polygon.")
+    if (isinstance(prediction_workers, bool) or not isinstance(prediction_workers, Integral)
+            or prediction_workers not in (1, 2)):
+        raise ValueError("Prediction workers must be 1 or 2.")
     output_directory.mkdir()
     try:
         with open_prepared_rasters(bands, reference_mask, assessment_mask) as reader:
@@ -282,10 +294,42 @@ def _open_map_inputs(
         raise
 
 
+_WindowCalculation = Callable[[], RasterWindowPrediction]
+
+
+def _predict_windows(
+    windows: Iterator[tuple[Window, _WindowCalculation | None]], workers: int,
+) -> Iterator[tuple[Window, RasterWindowPrediction | None]]:
+    """Return each result in raster order with at most two numerical jobs in flight.
+
+    Advancing the input iterator performs the reads on the caller's thread.
+    An empty AOI window carries no calculation. Closing the iterator cancels
+    queued futures and joins running calculations before raster cleanup.
+    """
+    if workers == 1:
+        for window, calculate in windows:
+            yield window, None if calculate is None else calculate()
+        return
+
+    pending = deque()
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="habitat-window")
+    try:
+        for window, calculate in windows:
+            pending.append((window, None if calculate is None else executor.submit(calculate)))
+            if len(pending) == workers:
+                ready_window, future = pending.popleft()
+                yield ready_window, None if future is None else future.result()
+        for ready_window, future in pending:
+            yield ready_window, None if future is None else future.result()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def _write_calibrated_maps(
     calibration: CalibratedHabitatFit, reader: PreparedRasterReader,
     aoi: Polygon | MultiPolygon, output_directory: Path, window_size_pixels: int,
-    output_compression_threads: int, progress: Callable[[str, int, int], None] | None,
+    output_compression_threads: int, prediction_workers: int,
+    progress: Callable[[str, int, int], None] | None,
 ) -> HabitatConditionMaps:
     """Apply one fit in source-aligned windows through the common numerical and TIFF writers."""
     result = HabitatConditionMaps(
@@ -339,38 +383,42 @@ def _write_calibrated_maps(
             status_0="outside assessment", status_1="insufficient predictors",
             status_2="predicted", **{f"status_{status_nodata}": "outside AOI"},
         )
-        completed = 0
-        for row in range(0, height, window_size_pixels):
-            for column in range(0, width, window_size_pixels):
-                destination_window = Window(
-                    column, row, min(window_size_pixels, width - column),
-                    min(window_size_pixels, height - row),
-                )
-                source_window = Window(
-                    crop.col_off + column, crop.row_off + row,
-                    destination_window.width, destination_window.height,
-                )
-                inside = geometry_mask(
-                    [aoi_geometry],
-                    out_shape=(int(source_window.height), int(source_window.width)),
-                    transform=window_transform(source_window, reader.transform), invert=True,
-                )
-                if not inside.any():
-                    # The five GeoTIFFs already supply their declared NoData for unwritten cells.
-                    completed += 1
-                    if progress is not None:
-                        progress(phase, completed, total)
-                    continue
-                data = reader.read_window(source_window, band_indices=prediction_band_indices)
-                prediction = predict_raster_window(
-                    data.values[:predictor_count], data.values[predictor_count:],
-                    predictor_names=calibration.predictor_names, response_names=response_names,
-                    response_models=response_models, reference_rmses=calibration.reference_rmses,
-                    reference_distribution=calibration.reference_distribution,
-                    aoi_pixel_mask=inside, reference_pixel_mask=inside & data.reference_mask,
-                    assessment_pixel_mask=data.assessment_mask,
-                    maximum_predictor_missing_fraction=calibration.maximum_predictor_missing_fraction,
-                )
+
+        def window_inputs() -> Iterator[tuple[Window, _WindowCalculation | None]]:
+            for row in range(0, height, window_size_pixels):
+                for column in range(0, width, window_size_pixels):
+                    destination_window = Window(
+                        column, row, min(window_size_pixels, width - column),
+                        min(window_size_pixels, height - row),
+                    )
+                    source_window = Window(
+                        crop.col_off + column, crop.row_off + row,
+                        destination_window.width, destination_window.height,
+                    )
+                    inside = geometry_mask(
+                        [aoi_geometry],
+                        out_shape=(int(source_window.height), int(source_window.width)),
+                        transform=window_transform(source_window, reader.transform), invert=True,
+                    )
+                    if not inside.any():
+                        yield destination_window, None
+                        continue
+                    data = reader.read_window(source_window, band_indices=prediction_band_indices)
+                    yield destination_window, partial(
+                        predict_raster_window,
+                        data.values[:predictor_count], data.values[predictor_count:],
+                        predictor_names=calibration.predictor_names, response_names=response_names,
+                        response_models=response_models, reference_rmses=calibration.reference_rmses,
+                        reference_distribution=calibration.reference_distribution,
+                        aoi_pixel_mask=inside, reference_pixel_mask=inside & data.reference_mask,
+                        assessment_pixel_mask=data.assessment_mask,
+                        maximum_predictor_missing_fraction=calibration.maximum_predictor_missing_fraction,
+                    )
+
+        predictions = outputs.enter_context(closing(_predict_windows(window_inputs(), prediction_workers)))
+        for completed, (destination_window, prediction) in enumerate(predictions, start=1):
+            # Empty AOI windows keep the declared NoData values in all five rasters.
+            if prediction is not None:
                 scores = prediction.departure_percentile.copy()
                 defined = scores != FLOAT_NODATA
                 scores[defined] = 1.0 - scores[defined]
@@ -379,7 +427,6 @@ def _write_calibrated_maps(
                 departure.write(prediction.observed_minus_expected, window=destination_window)
                 standardized.write(prediction.standardized_deviation, window=destination_window)
                 status.write(prediction.inference_status, window=destination_window)
-                completed += 1
-                if progress is not None:
-                    progress(phase, completed, total)
+            if progress is not None:
+                progress(phase, completed, total)
     return result

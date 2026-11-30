@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -96,7 +97,7 @@ class PreparedRunnerTests(unittest.TestCase):
         self, name: str, assessment: RasterBand | None = None,
         progress: Callable[[str, int, int], None] | None = None,
         categorical_predictor: str | None = "category",
-        *, output_compression_threads: int | None = None,
+        *, output_compression_threads: int | None = None, prediction_workers: int | None = None,
     ) -> HabitatConditionRun:
         """Calculate this fixture into a new directory.
 
@@ -106,14 +107,17 @@ class PreparedRunnerTests(unittest.TestCase):
             progress: Optional supervising callback.
             categorical_predictor: Use the category band, or omit it for a continuous-only fit.
             output_compression_threads: Explicit writer budget, or None to test the default.
+            prediction_workers: Explicit numerical worker budget, or None to test the default.
 
         Returns:
             Completed run and its output paths.
         """
-        compression = (
+        options = (
             {} if output_compression_threads is None
             else {"output_compression_threads": output_compression_threads}
         )
+        if prediction_workers is not None:
+            options["prediction_workers"] = prediction_workers
         return run_habitat_condition(
             self.predictors if categorical_predictor else self.predictors[1:],
             self.responses, self.reference_band, self.aoi,
@@ -121,7 +125,7 @@ class PreparedRunnerTests(unittest.TestCase):
             categorical_predictor_name=categorical_predictor, samples_per_class_per_block=100,
             random_seed=17, tile_size_pixels=8, window_size_pixels=5,
             covariance_shrinkage=0.1, assessment_mask=assessment, progress=progress,
-            **compression,
+            **options,
         )
 
     def test_continuous_only_similarity_outside_reference_sites(self) -> None:
@@ -524,6 +528,103 @@ class PreparedRunnerTests(unittest.TestCase):
                     self.aoi, self.directory / "mismatch", window_size_pixels=5,
                 )
             self.assertFalse((self.directory / "mismatch").exists())
+
+    def test_parallel_windows_match_serial_maps_and_progress(self) -> None:
+        """Reopen all five serial/parallel outputs including holes and partial edges."""
+        from scripts.prepared_rasters import PreparedRasterReader
+
+        gap = affine_transform(box(6, 0, 16, 24), [1000, 0, 0, -1000, -6000, 12000])
+        self.aoi = self.aoi.difference(gap)
+        caller = threading.current_thread()
+        original_read = PreparedRasterReader.read_window
+        original_write = rasterio.io.DatasetWriter.write
+
+        def checked_read(reader, window, **kwargs):
+            self.assertIs(threading.current_thread(), caller)
+            return original_read(reader, window, **kwargs)
+
+        def checked_write(writer, *args, **kwargs):
+            self.assertIs(threading.current_thread(), caller)
+            return original_write(writer, *args, **kwargs)
+
+        runs = []
+        events = []
+        for workers in (1, 2):
+            seen = []
+
+            def record(phase, done, total):
+                self.assertIs(threading.current_thread(), caller)
+                seen.append((phase, done, total))
+
+            with (
+                patch.object(PreparedRasterReader, "read_window", checked_read),
+                patch.object(rasterio.io.DatasetWriter, "write", checked_write),
+            ):
+                runs.append(self.run_model(
+                    f"workers-{workers}", self.assessment_band, record, prediction_workers=workers,
+                ))
+            events.append(seen)
+        self.assertEqual(events[0], events[1])
+        runs.append(prepared_runner.apply_habitat_condition(
+            prepared_runner.CalibratedHabitatFit.from_fitted(runs[0].fitted),
+            self.predictors, self.responses, self.reference_band, self.aoi, self.directory / "applied",
+            window_size_pixels=5, assessment_mask=self.assessment_band, prediction_workers=2,
+        ))
+        for run in runs[1:]:
+            self.assert_same_maps(runs[0], run)
+        for invalid in (0, 3, 1.5, True):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "workers"):
+                self.run_model("invalid", prediction_workers=invalid)
+            self.assertFalse((self.directory / "invalid").exists())
+
+    def test_parallel_window_failure_joins_work_before_cleanup(self) -> None:
+        """Force two active windows while cancelling the writer or failing the first worker."""
+
+        original = prepared_runner.predict_raster_window
+        remove_tree = prepared_runner.shutil.rmtree
+        for failure in ("cancel", "worker"):
+            with self.subTest(failure=failure):
+                second_entered = threading.Event()
+                first_finished = threading.Event()
+                second_finished = threading.Event()
+                lock = threading.Lock()
+                threads = []
+
+                def controlled(*args, **kwargs):
+                    with lock:
+                        threads.append(threading.current_thread())
+                    # Temperature at the first source pixel identifies the first submitted window.
+                    if np.isclose(args[0][0, 0, 0], self.values[3, 1, 1]):
+                        self.assertTrue(second_entered.wait(10))
+                        if failure == "worker":
+                            first_finished.set()
+                            raise RuntimeError("injected worker failure")
+                    else:
+                        second_entered.set()
+                        self.assertTrue(first_finished.wait(10))
+                        result = original(*args, **kwargs)
+                        second_finished.set()
+                        return result
+                    return original(*args, **kwargs)
+
+                def cancel(phase, completed, total):
+                    if failure == "cancel" and phase == "Predicting raster windows" and completed == 1:
+                        first_finished.set()
+                        raise RuntimeError("injected writer cancellation")
+
+                def checked_cleanup(path):
+                    self.assertTrue(second_finished.is_set())
+                    return remove_tree(path)
+
+                with (
+                    patch.object(prepared_runner, "predict_raster_window", controlled),
+                    patch.object(prepared_runner.shutil, "rmtree", checked_cleanup),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "injected"):
+                        self.run_model("interrupted", progress=cancel, prediction_workers=2)
+                self.assertEqual(len(threads), 2)
+                self.assertTrue(all(not thread.is_alive() for thread in threads))
+                self.assertFalse((self.directory / "interrupted").exists())
 
     def test_refusing_existing_output_preserves_its_contents(self) -> None:
         """Keep pre-existing files outside the runner's cleanup ownership."""
