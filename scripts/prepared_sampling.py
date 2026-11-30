@@ -173,7 +173,7 @@ def sample_prepared_rasters(
         progress(phase, 0, len(windows))
     for sequence, planned in enumerate(windows):
         window = planned.read_window
-        data = reader.read_window(window)
+        eligible, reference = reader.read_sample_masks(window)
         tile_transform = window_transform(planned.tile_window, reader.transform)
         tile_footprint = Polygon([
             tile_transform * point for point in
@@ -193,9 +193,9 @@ def sample_prepared_rasters(
             row_offset:row_offset + int(window.height),
             col_offset:col_offset + int(window.width),
         ]
-        rows, cols = np.nonzero(inside & np.any(np.isfinite(data.values), axis=0))
+        rows, cols = np.nonzero(inside & eligible)
         if len(rows):
-            x, y = xy(data.transform, rows, cols)
+            x, y = xy(window_transform(window, reader.transform), rows, cols)
             x, y = sampling_transform.transform(x, y)
             full_indices = (
                 (rows + row_offset) * tile_size_pixels + cols + col_offset
@@ -210,7 +210,7 @@ def sample_prepared_rasters(
                 sampling_block_rows=np.floor(
                     np.asarray(y) / block_size_meters,
                 ).astype(np.int64),
-                reference_site_classes=data.reference_mask[rows, cols].astype(np.uint8),
+                reference_site_classes=reference[rows, cols].astype(np.uint8),
                 random_seed=random_seed,
                 samples_per_class_per_block=samples_per_class_per_block,
             )
@@ -244,8 +244,7 @@ def sample_prepared_rasters(
         destination = slice(offset, offset + len(retained))
         columns["row"][destination] = rows
         columns["column"][destination] = cols
-        data = reader.read_window(planned.read_window)
-        values = data.values[
+        values = reader.read_values(planned.read_window)[
             :, rows - int(planned.read_window.row_off),
             cols - int(planned.read_window.col_off),
         ]

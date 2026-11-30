@@ -37,7 +37,7 @@ class PreparedRasterWindow:
     """Raster values and masks covering the same requested pixel window.
 
     Attributes:
-        values: Float64 (bands, rows, columns) array in the reader's band order.
+        values: Float64 (bands, rows, columns) array in the requested band order.
             Source NoData, masked and nonfinite values are represented by NaN.
         reference_mask: Boolean (rows, columns) mask of defined reference values
             equal to one. AOI clipping belongs to the caller.
@@ -76,13 +76,41 @@ class PreparedRasterReader:
     _reference_band: tuple[DatasetReader, int]
     _assessment_band: tuple[WarpedVRT, int] | None
 
-    def read_window(self, window: Window) -> PreparedRasterWindow:
+    def read_sample_masks(self, window: Window) -> tuple[np.ndarray, np.ndarray]:
+        """Read eligibility and reference class for an in-bounds sampling window.
+
+        A finite value in any admitted band makes a pixel eligible. Once every
+        pixel is eligible, the remaining bands cannot change the result.
+        """
+        eligible = np.zeros((int(window.height), int(window.width)), dtype=bool)
+        for source, index in self._bands:
+            eligible |= np.isfinite(_read_band_values(source, index, window))
+            if eligible.all():
+                break
+        return eligible, _read_band_values(*self._reference_band, window) == 1
+
+    def read_values(
+        self, window: Window, *, band_indices: Sequence[int] | None = None,
+    ) -> np.ndarray:
+        """Read only the requested data bands for an in-bounds window.
+
+        Indices are zero-based positions in ``band_names``, in the desired
+        output order. The default reads every admitted band in selection order.
+        """
+        bands = self._bands if band_indices is None else (self._bands[i] for i in band_indices)
+        return np.stack([_read_band_values(source, index, window) for source, index in bands])
+
+    def read_window(
+        self, window: Window, *, band_indices: Sequence[int] | None = None,
+    ) -> PreparedRasterWindow:
         """Read named bands and binary masks for one window on the shared grid.
 
         Args:
             window: Caller-selected window with integer offsets and positive
                 integer dimensions entirely inside the shared raster. The caller
                 owns traversal, AOI clipping and cancellation between reads.
+            band_indices: Zero-based positions in ``band_names``, in the desired
+                output order. Omit to read every admitted data band.
 
         Returns:
             Ordered finite-or-NaN values, boolean masks and the window transform.
@@ -91,10 +119,7 @@ class PreparedRasterReader:
             RasterioError: If a source cannot be read.
         """
 
-        values = np.stack([
-            _read_band_values(source, index, window)
-            for source, index in self._bands
-        ])
+        values = self.read_values(window, band_indices=band_indices)
         reference_mask = _read_band_values(*self._reference_band, window) == 1
         assessment_mask = (
             None if self._assessment_band is None
