@@ -169,8 +169,8 @@ def run_habitat_condition(
         assessment_mask: Optional binary target mask, aligned by the reader using
             nearest resampling. It limits prediction, never sample selection.
         progress: Optional phase/completed/total callback passed through sampling
-            and fitting. Prediction reports 0 then each written window. Raising
-            cancels further work; all handles close and this run's files are removed.
+            and fitting. Prediction counts every output-grid window, including empty
+            windows. Raising cancels the run and removes its output files.
         output_compression_threads: Use 1 (default) when the job has one CPU or
             shares an unspecified allocation. Pass 2 when the caller grants this
             job capacity for parallel lossless TIFF compression. This setting
@@ -348,11 +348,18 @@ def _write_calibrated_maps(
                     crop.col_off + column, crop.row_off + row,
                     destination_window.width, destination_window.height,
                 )
-                data = reader.read_window(source_window)
                 inside = geometry_mask(
-                    [aoi_geometry], out_shape=data.reference_mask.shape,
-                    transform=data.transform, invert=True,
+                    [aoi_geometry],
+                    out_shape=(int(source_window.height), int(source_window.width)),
+                    transform=window_transform(source_window, reader.transform), invert=True,
                 )
+                if not inside.any():
+                    # The five GeoTIFFs already supply their declared NoData for unwritten cells.
+                    completed += 1
+                    if progress is not None:
+                        progress(phase, completed, total)
+                    continue
+                data = reader.read_window(source_window)
                 prediction = predict_raster_window(
                     data.values[predictor_indices], data.values[response_indices],
                     predictor_names=calibration.predictor_names, response_names=response_names,

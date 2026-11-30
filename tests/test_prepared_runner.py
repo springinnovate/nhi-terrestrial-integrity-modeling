@@ -21,7 +21,7 @@ from shapely.geometry import box, mapping
 
 from scripts import habitat_condition, prepared_runner
 from scripts.habitat_training import IntegrityConfiguration
-from scripts.prepared_rasters import RasterBand
+from scripts.prepared_rasters import PreparedRasterReader, RasterBand
 from scripts.prepared_runner import HabitatConditionRun, run_habitat_condition
 
 
@@ -63,7 +63,10 @@ class PreparedRunnerTests(unittest.TestCase):
         pixels = (box(1.1, 1.1, 22.9, 10.9)
                   .difference(box(1.1, 1.1, 3.9, 3.9))
                   .difference(box(10.1, 7.1, 12.9, 8.9)))
-        self.aoi = affine_transform(pixels, [1000, 0, 0, -1000, -6000, 12000])
+        to_grid = [1000, 0, 0, -1000, -6000, 12000]
+        self.aoi = affine_transform(pixels, to_grid)
+        # After the crop at column 1, this gap occupies a full 5-pixel window.
+        self.split_aoi = affine_transform(pixels.difference(box(16, 0, 21, 24)), to_grid)
         self.configuration = IntegrityConfiguration(
             fold_count=3, sampling_block_size_meters=2000,
             validation_block_size_meters=4000, minimum_predictor_coverage=0.8,
@@ -144,8 +147,13 @@ class PreparedRunnerTests(unittest.TestCase):
         from scripts.raster_cache_utils import CachedRasterTile, CacheTile
 
         previous_sample = None
-        for assessment in (None, self.assessment_band):
-            with self.subTest(assessment=assessment is not None):
+        cases = (
+            ("default", None, self.aoi),
+            ("assessment", self.assessment_band, self.aoi),
+            ("split", self.assessment_band, self.split_aoi),
+        )
+        for case, assessment, aoi in cases:
+            with self.subTest(case=case), patch.object(self, "aoi", aoi):
                 events: list[tuple[str, int, int]] = []
 
                 def report(phase: str, completed: int, total: int) -> None:
@@ -158,11 +166,24 @@ class PreparedRunnerTests(unittest.TestCase):
                     """
                     events.append((phase, completed, total))
 
-                run = self.run_model(f"output-{assessment is not None}", assessment, report)
+                prediction_reads = []
+                original_read = PreparedRasterReader.read_window
+
+                def record_read(reader, window, *args, **kwargs):
+                    if events and events[-1][0] == "Predicting raster windows":
+                        prediction_reads.append((window.row_off - 1, window.col_off - 1))
+                    return original_read(reader, window, *args, **kwargs)
+
+                with (
+                    patch.object(PreparedRasterReader, "read_window", record_read),
+                    patch("scripts.prepared_runner.predict_raster_window",
+                          wraps=habitat_condition.predict_raster_window) as kernel,
+                ):
+                    run = self.run_model(f"output-{case}", assessment, report)
                 fitted = run.fitted
                 self.assertEqual(("temperature", "category"), fitted.predictor_names)
                 self.assertEqual(("productivity", "canopy"), tuple(fitted.responses))
-                if previous_sample is not None:
+                if case == "assessment":
                     pd.testing.assert_frame_equal(fitted.prepared_data.table, previous_sample)
                 previous_sample = fitted.prepared_data.table
                 crop_transform = self.grid * Affine.translation(1, 1)
@@ -170,6 +191,12 @@ class PreparedRunnerTests(unittest.TestCase):
                     [mapping(self.aoi)], out_shape=(10, 22),
                     transform=crop_transform, invert=True,
                 )
+                expected_reads = [
+                    (row, column) for row in range(0, 10, 5) for column in range(0, 22, 5)
+                    if inside[row:row + 5, column:column + 5].any()
+                ]
+                self.assertEqual(prediction_reads, expected_reads)
+                self.assertEqual(kernel.call_count, len(expected_reads))
                 response_names = tuple(fitted.responses)
                 models = tuple(ResponseModel(
                     self.directory / "unused-model.joblib", name, name, name,
@@ -223,6 +250,7 @@ class PreparedRunnerTests(unittest.TestCase):
                         self.assertEqual(source.descriptions, descriptions)
                         self.assertEqual(source.nodata, nodata)
                         actual = source.read()
+                        np.testing.assert_array_equal(source.read_masks() != 0, expected != nodata)
                     self.assertEqual(actual.dtype, expected.dtype)
                     np.testing.assert_array_equal(actual, expected)
                 valid = similarity != -9999
@@ -311,7 +339,7 @@ class PreparedRunnerTests(unittest.TestCase):
         marker.write_text("keep", encoding="utf-8")
 
         def cancel(phase: str, completed: int, total: int) -> None:
-            """Cancel after the first prediction window is written.
+            """Cancel after the requested prediction window is reported.
 
             Args:
                 phase: Current calculation phase.
@@ -319,13 +347,19 @@ class PreparedRunnerTests(unittest.TestCase):
                 total: Steps in the phase.
 
             Raises:
-                InterruptedError: After the first written window.
+                InterruptedError: On the requested completed window.
             """
-            if phase == "Predicting raster windows" and completed == 1:
+            if phase == "Predicting raster windows" and completed == cancel_after:
                 raise InterruptedError("cancel this run")
 
-        for threads in (None, 2):
-            with self.subTest(threads=threads), self.assertRaisesRegex(InterruptedError, "cancel this run"):
+        for threads, cancel_after, aoi in (
+            (None, 1, self.aoi), (2, 1, self.aoi), (None, 4, self.split_aoi),
+        ):
+            with (
+                self.subTest(threads=threads, window=cancel_after),
+                patch.object(self, "aoi", aoi),
+                self.assertRaisesRegex(InterruptedError, "cancel this run"),
+            ):
                 self.run_model(
                     "cancelled", progress=cancel, output_compression_threads=threads
                 )
