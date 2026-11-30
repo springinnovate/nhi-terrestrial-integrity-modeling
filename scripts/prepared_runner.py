@@ -142,6 +142,7 @@ def run_habitat_condition(
     progress: Callable[[str, int, int], None] | None = None,
     output_compression_threads: int = 1,
     prediction_workers: int = 1,
+    allow_local_validation: bool = False,
 ) -> HabitatConditionRun:
     """Fit reference-site responses and write Habitat condition maps for an AOI.
 
@@ -182,6 +183,9 @@ def run_habitat_condition(
         prediction_workers: Use 1 (default) for serial calculation or 2 for a
             job with two CPUs and one inner BLAS thread. The calling thread
             reads inputs, writes rasters and reports progress in window order.
+        allow_local_validation: When clustered references cannot support regional
+            validation, test predictions on smaller held-out patches of the same
+            sampled raster. The fit records the local block side in pixels.
 
     Returns:
         Five completed GeoTIFF paths and the existing fitted result. The output grid
@@ -219,6 +223,11 @@ def run_habitat_condition(
             categorical_predictor_name=categorical_predictor_name,
             response_names=response_names, covariance_shrinkage=covariance_shrinkage,
             progress=progress,
+            local_validation_pixel_size_meters=(
+                max(math.hypot(reader.transform.a, reader.transform.d),
+                    math.hypot(reader.transform.b, reader.transform.e))
+                if allow_local_validation else None
+            ),
         )
         maps = _write_calibrated_maps(
             CalibratedHabitatFit.from_fitted(fitted), reader, aoi, output_directory,

@@ -70,6 +70,8 @@ class PreparedReferenceConditionData:
         excluded_predictor_names: Predictor columns removed for low coverage.
         continuous_predictor_names: Retained continuous predictor columns.
         categorical_predictor_name: Retained categorical predictor column.
+        local_validation_block_pixels: Side of a local square holdout block in input
+            raster pixels, or None when using the configured regional blocks.
     """
 
     table: pd.DataFrame
@@ -79,6 +81,7 @@ class PreparedReferenceConditionData:
     excluded_predictor_names: tuple[str, ...]
     continuous_predictor_names: tuple[str, ...]
     categorical_predictor_name: str | None
+    local_validation_block_pixels: int | None = None
 
 
 def weighted_quantiles(
@@ -143,32 +146,41 @@ def assign_spatial_folds(
         configuration.validation_block_size_meters
         // configuration.sampling_block_size_meters
     )
-    assigned_table = sample_table.copy()
-    assigned_table["validation_block_column"] = (
-        assigned_table["sampling_block_column"].astype(np.int64)
-        // sampling_blocks_per_validation_side
+    assigned_table, block_summary = _group_validation_blocks(
+        sample_table,
+        sample_table["sampling_block_column"].astype(np.int64) // sampling_blocks_per_validation_side,
+        sample_table["sampling_block_row"].astype(np.int64) // sampling_blocks_per_validation_side,
     )
-    assigned_table["validation_block_row"] = (
-        assigned_table["sampling_block_row"].astype(np.int64)
-        // sampling_blocks_per_validation_side
+    fold_by_block = _balance_spatial_folds(
+        block_summary, block_summary["represented_reference_area_m2"], configuration.fold_count,
     )
+    for records in (assigned_table, block_summary):
+        records["spatial_fold"] = (
+            records["validation_block_id"].map(fold_by_block).astype(np.int16)
+        )
+    return assigned_table, block_summary
 
-    block_pairs = (
-        assigned_table[["validation_block_column", "validation_block_row"]]
-        .drop_duplicates()
-        .sort_values(["validation_block_column", "validation_block_row"])
-        .reset_index(drop=True)
-    )
-    block_pairs["validation_block_id"] = np.arange(
-        1,
-        len(block_pairs) + 1,
-        dtype=np.int64,
-    )
-    assigned_table = assigned_table.merge(
-        block_pairs,
-        on=["validation_block_column", "validation_block_row"],
-        how="left",
-        validate="many_to_one",
+
+def _group_validation_blocks(
+    table: pd.DataFrame, columns: pd.Series, rows: pd.Series,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Index square holdout blocks and summarize the sampled area in each.
+
+    Args:
+        table: Sample rows with reference labels and represented-area weights.
+        columns: Validation-grid column for each row in table order.
+        rows: Validation-grid row for each row in table order.
+
+    Returns:
+        A fresh sample table and one area summary per block, with identical
+        one-based block IDs ordered by column and row.
+    """
+    assigned_table = table.assign(
+        validation_block_column=columns, validation_block_row=rows,
+    ).reset_index(drop=True)
+    assigned_table["validation_block_id"] = (
+        assigned_table.groupby(["validation_block_column", "validation_block_row"], sort=True)
+        .ngroup() + 1
     )
     assigned_table["reference_area_m2"] = (
         assigned_table["area_weight_m2"] * assigned_table["reference_site"]
@@ -187,35 +199,29 @@ def assign_spatial_folds(
         represented_area_m2=("area_weight_m2", "sum"),
         represented_reference_area_m2=("reference_area_m2", "sum"),
     )
-    fold_by_block_id = _balance_block_areas(block_summary, configuration.fold_count)
-    block_summary["spatial_fold"] = block_summary["validation_block_id"].map(
-        fold_by_block_id
-    ).astype(np.int16)
-    assigned_table["spatial_fold"] = assigned_table["validation_block_id"].map(
-        fold_by_block_id
-    ).astype(np.int16)
     assigned_table.drop(columns="reference_area_m2", inplace=True)
     return assigned_table, block_summary
 
 
-def _balance_block_areas(block_summary: pd.DataFrame, fold_count: int) -> dict[int, int]:
-    """Assign whole blocks to folds, balancing reference area first and total area second.
+def _balance_spatial_folds(
+    block_summary: pd.DataFrame, reference_weights: pd.Series, fold_count: int,
+) -> dict[int, int]:
+    """Assign whole blocks to folds, balancing reference weights before total area.
 
     Args:
-        block_summary: One row per validation block with its ID, total area and
-            the represented reference area eligible for this assignment.
+        block_summary: One row per validation block with its ID and represented area.
+        reference_weights: Reference area or measured pixel count on the same index.
         fold_count: Requested number of spatial holdouts.
 
     Returns:
         One-based fold number for every validation block ID.
     """
-    reference_blocks = block_summary[
-        block_summary["represented_reference_area_m2"] > 0
-    ].sort_values(
-        ["represented_reference_area_m2", "represented_area_m2"],
+    blocks = block_summary.assign(reference_weight=reference_weights)
+    reference_blocks = blocks[blocks["reference_weight"] > 0].sort_values(
+        ["reference_weight", "represented_area_m2"],
         ascending=False,
     )
-    fold_reference_areas = np.zeros(fold_count, dtype=np.float64)
+    fold_reference_weights = np.zeros(fold_count, dtype=np.float64)
     fold_total_areas = np.zeros(fold_count, dtype=np.float64)
     fold_block_counts = np.zeros(fold_count, dtype=np.int64)
     fold_by_block_id: dict[int, int] = {}
@@ -223,20 +229,20 @@ def _balance_block_areas(block_summary: pd.DataFrame, fold_count: int) -> dict[i
         fold_offset = min(
             range(fold_count),
             key=lambda offset: (
-                fold_reference_areas[offset],
+                fold_reference_weights[offset],
                 fold_total_areas[offset],
                 fold_block_counts[offset],
                 offset,
             ),
         )
         fold_by_block_id[int(block.validation_block_id)] = fold_offset + 1
-        fold_reference_areas[fold_offset] += float(block.represented_reference_area_m2)
+        fold_reference_weights[fold_offset] += float(block.reference_weight)
         fold_total_areas[fold_offset] += float(block.represented_area_m2)
         fold_block_counts[fold_offset] += 1
 
-    nonreference_blocks = block_summary[
-        block_summary["represented_reference_area_m2"] == 0
-    ].sort_values("represented_area_m2", ascending=False)
+    nonreference_blocks = blocks[blocks["reference_weight"] == 0].sort_values(
+        "represented_area_m2", ascending=False,
+    )
     for block in nonreference_blocks.itertuples(index=False):
         fold_offset = min(
             range(fold_count),
@@ -884,10 +890,58 @@ class FittedHabitatCondition:
     maximum_predictor_missing_fraction: float | None = None
 
 
+def _validation_grids(
+    prepared: PreparedReferenceConditionData,
+    configuration: IntegrityConfiguration,
+    local_validation_pixel_size_meters: float | None,
+) -> Iterator[PreparedReferenceConditionData]:
+    """Try regional blocks first, then smaller whole patches for clustered raster references.
+
+    Args:
+        prepared: Original regional blocks and predictor-screened sample.
+        configuration: Regional block width and minimum training size.
+        local_validation_pixel_size_meters: Longest input pixel side, or None for
+            fixed regional validation. Local grids use the sampled row and column.
+
+    Yields:
+        The original design, followed by square raster blocks with successively
+        halved sides down to one pixel. The local grid starts at the top-left
+        reference extent so shifting the raster crop preserves patch membership.
+        References may straddle the edge or corner of neighboring regional blocks.
+    """
+    yield prepared
+    if local_validation_pixel_size_meters is None:
+        return
+    table = prepared.table
+    reference = table.loc[table["usable_for_gam"] & table["reference_site"].eq(1)]
+    if len(reference) < max(2, configuration.spline_knot_count) + 2:
+        return
+    regional = reference[["validation_block_column", "validation_block_row"]]
+    if (regional.max() - regional.min()).max() > 1:
+        return
+    pixels = reference[["row", "column"]]
+    origin = pixels.min()
+    # A local block must be smaller than the regional width and split the sites.
+    regional_width_pixels = configuration.validation_block_size_meters / local_validation_pixel_size_meters
+    largest = min(
+        int((pixels.max() - origin).max()),
+        int(np.ceil(regional_width_pixels)) - 1,
+    )
+    columns = table["column"] - origin["column"]
+    rows = table["row"] - origin["row"]
+    for exponent in reversed(range(max(0, largest).bit_length())):
+        width = 1 << exponent
+        grouped, blocks = _group_validation_blocks(table, columns // width, rows // width)
+        yield replace(
+            prepared, table=grouped, block_summary=blocks, local_validation_block_pixels=width,
+        )
+
+
 def _screen_reference_folds(
     prepared: PreparedReferenceConditionData,
     response_names: tuple[str, ...],
     configuration: IntegrityConfiguration,
+    local_validation_pixel_size_meters: float | None,
 ) -> tuple[PreparedReferenceConditionData, pd.DataFrame]:
     """Find a shared spatial holdout design supported by the sampled measurements.
 
@@ -895,13 +949,15 @@ def _screen_reference_folds(
         prepared: Sampled predictors and original area-balanced block assignments.
         response_names: Requested responses in fitting order.
         configuration: Required fold count, block width and screening thresholds.
+        local_validation_pixel_size_meters: Input pixel size when local spatial
+            validation is allowed for clustered sites, or None for regional folds.
 
     Returns:
         The original design and coverage whenever any response can be fitted.
         If every response fails, retry spatially rejected responses in order of
-        measured reference rows. Balance whole blocks by the area with usable
-        measurements for that response, then screen all responses on that design.
-        Only measurement availability is used to reassign blocks.
+        measured reference rows. Prefer the first supported regional arrangement.
+        Local validation uses the largest supported patch size and at most the
+        requested number of folds. Screen all responses on the selected design.
 
     Raises:
         ValueError: If no response passes screening on a supported design.
@@ -914,55 +970,101 @@ def _screen_reference_folds(
         return prepared, coverage
 
     spatial = coverage.loc[coverage["status"].eq("insufficient_spatial_fold_support")]
-    reference = table.loc[table["usable_for_gam"] & table["reference_site"].eq(1)]
-    support_detail = ""
     candidates = spatial.sort_values(
         "defined_reference_rows", ascending=False, kind="stable",
-    )
-    for row in candidates.itertuples(index=False):
-        values = pd.to_numeric(reference[row.response], errors="coerce")
-        measured = reference.loc[np.isfinite(values), ["validation_block_id", "area_weight_m2"]]
-        by_block = measured.groupby("validation_block_id")["area_weight_m2"].sum()
-        if not support_detail:
-            block_unit = "block" if len(by_block) == 1 else "blocks"
-            support_detail = (
-                f"For {row.response}, the model found {len(measured)} usable reference "
-                f"pixels in {len(by_block)} spatial {block_unit} "
-                f"({configuration.validation_block_size_meters / 1000:g} km wide). "
-                f"Each of the {configuration.fold_count} validation groups needs at "
-                f"least 2 measured reference pixels and at least "
-                f"{max(2, configuration.spline_knot_count)} outside it for training. "
-                f"Choose reference sites covering at least {configuration.fold_count} "
-                "different blocks where the selected datasets have measurements. "
-            )
-        if len(by_block) < configuration.fold_count:
-            continue
-        blocks = prepared.block_summary
-        block_ids = blocks["validation_block_id"]
-        fold_by_block = _balance_block_areas(
-            blocks.assign(represented_reference_area_m2=block_ids.map(by_block).fillna(0)),
-            configuration.fold_count,
+    )["response"].tolist()
+    support_detail = ""
+    if candidates:
+        references = table.loc[table["usable_for_gam"] & table["reference_site"].eq(1)]
+        values = pd.to_numeric(references[candidates[0]], errors="coerce")
+        measured = references.loc[np.isfinite(values)]
+        count = measured["validation_block_id"].nunique()
+        support_detail = (
+            f"For {candidates[0]}, the model found {len(measured)} usable reference "
+            f"pixels in {count} spatial {'block' if count == 1 else 'blocks'} "
+            f"({configuration.validation_block_size_meters / 1000:g} km wide). "
         )
-        candidate_table = table.assign(
-            spatial_fold=table["validation_block_id"].map(fold_by_block).astype(np.int16)
+        groups = (
+            f"Each of the {configuration.fold_count} validation groups"
+            if local_validation_pixel_size_meters is None else "Each held-out group"
         )
-        candidate = summarize_response_coverage(
-            candidate_table, (row.response,), (row.response,), configuration,
+        support_detail += (
+            f"{groups} needs at least 2 measured reference pixels and at least "
+            f"{max(2, configuration.spline_knot_count)} outside it for training. "
+            "Include more reference pixels with measurements in different patches. "
         )
-        if candidate["status"].eq("fit").any():
-            assigned = replace(
-                prepared, table=candidate_table,
-                block_summary=blocks.assign(
-                    spatial_fold=block_ids.map(fold_by_block).astype(np.int16),
-                ),
-            )
-            return assigned, summarize_response_coverage(
-                candidate_table, response_names, response_names, configuration,
-            )
+        for design in _validation_grids(
+            prepared, configuration, local_validation_pixel_size_meters,
+        ):
+            supported = _try_measured_folds(design, candidates, response_names, configuration)
+            if supported is not None:
+                return supported
+    elif local_validation_pixel_size_meters is not None:
+        support_detail = (
+            "The selected responses need more measured coverage or variation at the "
+            "reference sites. Include reference pixels with different observed values. "
+        )
     reasons = ", ".join(
         f"{row.response}={row.status}" for row in coverage.itertuples(index=False)
     )
     raise ValueError(f"{support_detail}None of the requested responses can be fit: {reasons}")
+
+
+def _try_measured_folds(
+    design: PreparedReferenceConditionData,
+    candidates: list[str],
+    response_names: tuple[str, ...],
+    configuration: IntegrityConfiguration,
+) -> tuple[PreparedReferenceConditionData, pd.DataFrame] | None:
+    """Find a common set of whole-block holdouts supported by measured reference pixels.
+
+    Args:
+        design: Sample and summary on the current regional or local block grid.
+        candidates: Spatially rejected responses in descending measurement count.
+        response_names: All responses to screen on a successful design.
+        configuration: Requested folds and numerical screening requirements.
+
+    Returns:
+        Assigned sample and coverage, or None if these blocks cannot support a fit.
+        Regional groups balance represented area. Local groups balance the number
+        of measured pixels while fitting and calibration retain the original weights.
+    """
+    table, blocks = design.table, design.block_summary
+    reference = table.loc[table["usable_for_gam"] & table["reference_site"].eq(1)]
+    block_ids = blocks["validation_block_id"]
+    for name in candidates:
+        values = pd.to_numeric(reference[name], errors="coerce")
+        measured = reference.loc[np.isfinite(values)]
+        groups = measured.groupby("validation_block_id")["area_weight_m2"]
+        fold_count = configuration.fold_count
+        if design.local_validation_block_pixels is None:
+            weights = groups.sum()
+        else:
+            weights = groups.size()
+            fold_count = min(fold_count, len(weights), len(measured) // 2)
+        if fold_count < 2 or len(weights) < fold_count:
+            continue
+        fold_by_block = _balance_spatial_folds(blocks, block_ids.map(weights).fillna(0), fold_count)
+        fit_configuration = replace(configuration, fold_count=fold_count)
+        validation_reference = reference.assign(
+            spatial_fold=reference["validation_block_id"].map(fold_by_block)
+        )
+        candidate = summarize_response_coverage(
+            validation_reference, (name,), (name,), fit_configuration,
+        )
+        if candidate["status"].iat[0] != "fit":
+            continue
+        assigned = replace(
+            design,
+            table=table.assign(
+                spatial_fold=table["validation_block_id"].map(fold_by_block).astype(np.int16),
+            ),
+            block_summary=blocks.assign(spatial_fold=block_ids.map(fold_by_block).astype(np.int16)),
+        )
+        return assigned, summarize_response_coverage(
+            assigned.table, response_names, response_names, fit_configuration,
+        )
+    return None
 
 
 def fit_habitat_condition(
@@ -974,12 +1076,15 @@ def fit_habitat_condition(
     response_names: tuple[str, ...],
     covariance_shrinkage: float,
     progress: Callable[[str, int, int], None] | None = None,
+    local_validation_pixel_size_meters: float | None = None,
 ) -> FittedHabitatCondition:
     """Fit response models and their reference departure distribution from samples.
 
     Screen the requested responses and fit them on one shared set of spatial
     folds. If all responses fail the original assignment, measured reference
-    area can rebalance whole blocks at the requested validation scale.
+    area can rebalance whole blocks at the requested validation scale. A caller
+    supplying a raster pixel size also permits smaller held-out patches for
+    compact sites. Their diagnostics describe prediction within the reference area.
     Calibrate the combined departure distribution from reference rows with finite
     held-out standardized residuals for every fitted response. Background rows
     influence predictor coverage but never train a response or its distribution.
@@ -1001,31 +1106,47 @@ def fit_habitat_condition(
             calibration each report 0 then 1. Fitting counts each validation fold
             and final all-reference fit. Exceptions propagate, allowing the caller
             to cancel between fits; no background work is started.
+        local_validation_pixel_size_meters: Longest side of an input raster cell
+            in meters. Supply it and the sampled raster row and column to allow
+            locally held-out patches when regional validation fails. None keeps
+            the configured regional validation design.
 
     Returns:
         Fitted responses, ordered predictors, reference distribution and diagnostics
         ready for the existing raster-window prediction function.
 
     Raises:
-        ValueError: If predictor coverage is insufficient, a predictor has no
+        ValueError: If local validation lacks a positive pixel size or raster
+            row and column, predictor coverage is insufficient, a predictor has no
             usable reference training values, no response can be fit,
             a fitted response has nonpositive or nonfinite reference RMSE, or
             complete reference departures cannot support calibration.
         numpy.linalg.LinAlgError: If the reference covariance cannot be inverted.
     """
 
+    if local_validation_pixel_size_meters is not None and (
+        not np.isfinite(local_validation_pixel_size_meters)
+        or local_validation_pixel_size_meters <= 0
+        or not {"row", "column"}.issubset(sample_table.columns)
+    ):
+        raise ValueError(
+            "Local validation requires raster row and column and a positive finite pixel size."
+        )
     if progress is not None:
         progress("Preparing model samples", 0, 1)
     prepared = prepare_reference_condition_data(
         sample_table, configuration, predictor_names, categorical_predictor_name,
     )
-    prepared, coverage = _screen_reference_folds(prepared, response_names, configuration)
+    prepared, coverage = _screen_reference_folds(
+        prepared, response_names, configuration, local_validation_pixel_size_meters,
+    )
+    fit_configuration = replace(configuration, fold_count=int(prepared.table["spatial_fold"].max()))
     fitted_names = tuple(coverage.loc[coverage["status"].eq("fit"), "response"])
     if progress is not None:
         progress("Preparing model samples", 1, 1)
 
     completed_fits = 0
-    total_fits = len(fitted_names) * (configuration.fold_count + 1)
+    total_fits = len(fitted_names) * (fit_configuration.fold_count + 1)
 
     def report_completed_fit() -> None:
         """Count one completed validation fold or final all-reference fit.
@@ -1041,7 +1162,7 @@ def fit_habitat_condition(
         progress("Fitting response models", 0, total_fits)
     by_name: dict[str, ValidatedResponseModel] = {}
     for name, fitted in _fit_validated_responses(
-        prepared, fitted_names, configuration, report_completed_fit,
+        prepared, fitted_names, fit_configuration, report_completed_fit,
     ):
         reference_rmse = fitted.overall_metrics["weighted_rmse"]
         if not np.isfinite(reference_rmse) or reference_rmse <= 0:
