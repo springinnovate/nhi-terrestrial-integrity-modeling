@@ -428,6 +428,30 @@ class HabitatTrainingTest(unittest.TestCase):
                 sample, configuration, response_names=("constant_response",), **arguments,
             )
 
+        # Background values keep the predictor above the area coverage threshold.
+        reference = sample["reference_site"].eq(1)
+        sample.loc[~reference, "area_weight_m2"] *= 10
+        sample["productivity"] = 2 * sample["canopy_fraction"]
+        assigned, _ = training.assign_spatial_folds(sample, configuration)
+        training_reference = reference & assigned["spatial_fold"].ne(1)
+        for predictor, missing in (
+            ("wetness", reference),
+            ("wetness", training_reference),
+            ("land_cover", training_reference),
+        ):
+            case = sample.copy()
+            case.loc[missing, predictor] = np.nan
+            with self.subTest(predictor=predictor, missing_rows=missing.sum()):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"'{predictor}'.*no usable reference values.*spatial fold 1.*"
+                    r"canopy_fraction, productivity.*remove",
+                ):
+                    training.fit_habitat_condition(
+                        case, configuration, response_names=("canopy_fraction", "productivity"),
+                        **arguments,
+                    )
+
     def test_rejects_nonpositive_or_nonfinite_validation_rmse(self) -> None:
         """Prevent undefined standardized residuals from reaching calibration."""
         sample, configuration = _fitting_sample()

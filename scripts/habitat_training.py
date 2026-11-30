@@ -344,6 +344,8 @@ def calculate_imputation_values(
     training_table: pd.DataFrame,
     continuous_predictor_names: Sequence[str],
     categorical_predictor_name: str | None,
+    *,
+    fit_context: str = "this fit",
 ) -> dict[str, float]:
     """Learn area-weighted replacements from training rows only.
 
@@ -354,29 +356,39 @@ def calculate_imputation_values(
         training_table: Rows available to a fold's training model.
         continuous_predictor_names: Continuous columns needing medians.
         categorical_predictor_name: Optional categorical column needing a mode.
+        fit_context: Fold or final fit and response names for input errors.
 
     Returns:
         Replacement value keyed by predictor column.
+
+    Raises:
+        ValueError: If a predictor has no finite training value with positive area.
     """
 
     area_weights = training_table["area_weight_m2"].to_numpy(dtype=np.float64)
-    imputation_values: dict[str, float] = {}
-    for predictor_name in continuous_predictor_names:
-        predictor_values = training_table[predictor_name].to_numpy(dtype=np.float64)
-        imputation_values[predictor_name] = float(
-            weighted_quantiles(predictor_values, area_weights, [0.5])[0]
-        )
-
-    if categorical_predictor_name is None:
-        return imputation_values
-
-    defined_categories = training_table[categorical_predictor_name].notna()
-    category_areas = (
-        training_table.loc[defined_categories]
-        .groupby(categorical_predictor_name, sort=True)["area_weight_m2"]
-        .sum()
+    positive_area = np.isfinite(area_weights) & (area_weights > 0)
+    predictor_names = habitat_condition.ordered_predictor_names(
+        tuple(continuous_predictor_names), categorical_predictor_name,
     )
-    imputation_values[categorical_predictor_name] = float(category_areas.idxmax())
+    imputation_values: dict[str, float] = {}
+    for predictor_name in predictor_names:
+        predictor_values = training_table[predictor_name].to_numpy(dtype=np.float64)
+        usable = positive_area & np.isfinite(predictor_values)
+        if not usable.any():
+            raise ValueError(
+                f"Predictor {predictor_name!r} has no usable reference values in {fit_context}. "
+                "Choose reference sites with data for this predictor or remove it."
+            )
+        if predictor_name == categorical_predictor_name:
+            category_areas = (
+                training_table.loc[usable]
+                .groupby(predictor_name, sort=True)["area_weight_m2"]
+                .sum()
+            )
+            replacement = category_areas.idxmax()
+        else:
+            replacement = weighted_quantiles(predictor_values, area_weights, [0.5])[0]
+        imputation_values[predictor_name] = float(replacement)
     return imputation_values
 
 
@@ -750,6 +762,7 @@ def _fit_validated_responses(
     metrics: dict[str, list[dict[str, float]]] = {name: [] for name in response_names}
 
     for fold in (*range(1, configuration.fold_count + 1), None):
+        fit_stage = "the all-reference fit" if fold is None else f"spatial fold {fold}"
         training_candidates = reference if fold is None else reference & (folds != fold)
         assessment = None if fold is None else usable & (folds == fold)
         validation_table = None if assessment is None else table.loc[assessment]
@@ -765,6 +778,7 @@ def _fit_validated_responses(
                 training_rows,
                 prepared.continuous_predictor_names,
                 prepared.categorical_predictor_name,
+                fit_context=f"{fit_stage} for {', '.join(names)}",
             )
             fits = habitat_condition.fit_responses_on_shared_rows(
                 training_rows,
@@ -894,7 +908,8 @@ def fit_habitat_condition(
         ready for the existing raster-window prediction function.
 
     Raises:
-        ValueError: If predictor coverage is insufficient, no response can be fit,
+        ValueError: If predictor coverage is insufficient, a predictor has no
+            usable reference training values, no response can be fit,
             a fitted response has nonpositive or nonfinite reference RMSE, or
             complete reference departures cannot support calibration.
         numpy.linalg.LinAlgError: If the reference covariance cannot be inverted.
