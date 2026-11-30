@@ -345,6 +345,16 @@ Each of the five output GeoTIFFs uses one compression thread by default. Set
 available. This setting overrides GDAL's global thread count for these files.
 Allow for the total CPU demand when running simultaneous jobs.
 
+Prediction windows run serially by default. For a job allocated two CPUs, set
+`prediction_workers=2` on `run_habitat_condition` or `apply_habitat_condition`
+and limit BLAS to one thread. The caller reads and writes rasters in window
+order while up to two numerical predictions run concurrently. The [window
+benchmark](benchmarks/prediction_windows.py) compares full runs and isolated
+prediction on a 760 × 760 grid of 500 m pixels, with 20 predictors and 18
+responses or five predictors and two responses. Each trial reopens all five
+rasters to verify their pixels and masks. Two workers trade additional memory
+and first-window latency for lower total prediction time on these stacks.
+
 When only the assessment mask changes, use the fit from a completed run to
 produce all five maps for the new mask. The calibration holds the learned
 predictor transformations, response regressions, held-out error scales,
