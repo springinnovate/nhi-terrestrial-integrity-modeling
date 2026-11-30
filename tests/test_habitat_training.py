@@ -314,6 +314,59 @@ class HabitatTrainingTest(unittest.TestCase):
             ("Calibrating reference departures", 1, 1),
         ])
 
+    def test_validates_whole_blocks_with_usable_reference_measurements(self) -> None:
+        """Recover an empty holdout and explain a selection confined to one block."""
+        sample, configuration = _fitting_sample()
+        block = sample["sampling_block_column"] // 2
+        reference = sample["reference_site"].eq(1)
+        # Blocks 0 and 3 occupy the same original holdout. One lacks usable
+        # predictors at reference sites, the other lacks response measurements.
+        sample.loc[reference & block.eq(0), ["elevation_m", "wetness"]] = np.nan
+        sample.loc[
+            reference & block.eq(3), ["canopy_fraction", "productivity"]
+        ] = np.nan
+        sample["missing_response"] = np.nan
+        arguments = dict(
+            predictor_names=("elevation_m", "wetness", "land_cover"),
+            categorical_predictor_name="land_cover",
+            response_names=(
+                "canopy_fraction", "productivity", "constant_response", "missing_response",
+            ),
+            covariance_shrinkage=0.1,
+        )
+        fitted = training.fit_habitat_condition(sample, configuration, **arguments)
+        self.assertEqual(tuple(fitted.responses), ("canopy_fraction", "productivity"))
+        table = fitted.prepared_data.table
+        blocks = fitted.prepared_data.block_summary.set_index("validation_block_id")
+        np.testing.assert_array_equal(
+            table["spatial_fold"], table["validation_block_id"].map(blocks["spatial_fold"])
+        )
+        self.assertEqual(int(blocks["sampled_reference_rows"].sum()), int(reference.sum()))
+        for response in fitted.responses.values():
+            held_out = table.loc[
+                table["reference_site"].eq(1) & np.isfinite(response.standardized_departure)
+            ]
+            counts = held_out.groupby("spatial_fold").size()
+            self.assertEqual(len(counts), configuration.fold_count)
+            self.assertGreaterEqual(counts.min(), 2)
+            np.testing.assert_array_equal(counts, response.fold_metrics["validation_reference_rows"])
+            self.assertFalse(held_out["validation_block_column"].isin([0, 3]).any())
+        self.assertEqual(
+            fitted.response_coverage.set_index("response")["status"].to_dict(),
+            {
+                "canopy_fraction": "fit",
+                "productivity": "fit",
+                "constant_response": "no_reference_variation",
+                "missing_response": "no_reference_values",
+            },
+        )
+
+        sample["sampling_block_column"] = 0
+        with self.assertRaisesRegex(
+            ValueError, r"1 spatial block \(2 km wide\).*3 validation groups"
+        ):
+            training.fit_habitat_condition(sample, configuration, **arguments)
+
     def test_matches_cli_models_diagnostics_and_reference_calibration(self) -> None:
         """Fit the same table through the callable and the existing CLI workflow."""
         from scripts import fit_grassland_integrity_parameters as cli

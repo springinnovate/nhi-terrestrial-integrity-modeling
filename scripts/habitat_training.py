@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -187,19 +187,41 @@ def assign_spatial_folds(
         represented_area_m2=("area_weight_m2", "sum"),
         represented_reference_area_m2=("reference_area_m2", "sum"),
     )
+    fold_by_block_id = _balance_block_areas(block_summary, configuration.fold_count)
+    block_summary["spatial_fold"] = block_summary["validation_block_id"].map(
+        fold_by_block_id
+    ).astype(np.int16)
+    assigned_table["spatial_fold"] = assigned_table["validation_block_id"].map(
+        fold_by_block_id
+    ).astype(np.int16)
+    assigned_table.drop(columns="reference_area_m2", inplace=True)
+    return assigned_table, block_summary
+
+
+def _balance_block_areas(block_summary: pd.DataFrame, fold_count: int) -> dict[int, int]:
+    """Assign whole blocks to folds, balancing reference area first and total area second.
+
+    Args:
+        block_summary: One row per validation block with its ID, total area and
+            the represented reference area eligible for this assignment.
+        fold_count: Requested number of spatial holdouts.
+
+    Returns:
+        One-based fold number for every validation block ID.
+    """
     reference_blocks = block_summary[
         block_summary["represented_reference_area_m2"] > 0
     ].sort_values(
         ["represented_reference_area_m2", "represented_area_m2"],
         ascending=False,
     )
-    fold_reference_areas = np.zeros(configuration.fold_count, dtype=np.float64)
-    fold_total_areas = np.zeros(configuration.fold_count, dtype=np.float64)
-    fold_block_counts = np.zeros(configuration.fold_count, dtype=np.int64)
+    fold_reference_areas = np.zeros(fold_count, dtype=np.float64)
+    fold_total_areas = np.zeros(fold_count, dtype=np.float64)
+    fold_block_counts = np.zeros(fold_count, dtype=np.int64)
     fold_by_block_id: dict[int, int] = {}
     for block in reference_blocks.itertuples(index=False):
         fold_offset = min(
-            range(configuration.fold_count),
+            range(fold_count),
             key=lambda offset: (
                 fold_reference_areas[offset],
                 fold_total_areas[offset],
@@ -217,7 +239,7 @@ def assign_spatial_folds(
     ].sort_values("represented_area_m2", ascending=False)
     for block in nonreference_blocks.itertuples(index=False):
         fold_offset = min(
-            range(configuration.fold_count),
+            range(fold_count),
             key=lambda offset: (
                 fold_total_areas[offset],
                 fold_block_counts[offset],
@@ -228,16 +250,7 @@ def assign_spatial_folds(
         fold_total_areas[fold_offset] += float(block.represented_area_m2)
         fold_block_counts[fold_offset] += 1
 
-    block_summary["spatial_fold"] = block_summary["validation_block_id"].map(
-        fold_by_block_id
-    )
-    assigned_table["spatial_fold"] = assigned_table["validation_block_id"].map(
-        fold_by_block_id
-    )
-    assigned_table.drop(columns="reference_area_m2", inplace=True)
-    assigned_table["spatial_fold"] = assigned_table["spatial_fold"].astype(np.int16)
-    block_summary["spatial_fold"] = block_summary["spatial_fold"].astype(np.int16)
-    return assigned_table, block_summary
+    return fold_by_block_id
 
 
 def prepare_reference_condition_data(
@@ -871,6 +884,87 @@ class FittedHabitatCondition:
     maximum_predictor_missing_fraction: float | None = None
 
 
+def _screen_reference_folds(
+    prepared: PreparedReferenceConditionData,
+    response_names: tuple[str, ...],
+    configuration: IntegrityConfiguration,
+) -> tuple[PreparedReferenceConditionData, pd.DataFrame]:
+    """Find a shared spatial holdout design supported by the sampled measurements.
+
+    Args:
+        prepared: Sampled predictors and original area-balanced block assignments.
+        response_names: Requested responses in fitting order.
+        configuration: Required fold count, block width and screening thresholds.
+
+    Returns:
+        The original design and coverage whenever any response can be fitted.
+        If every response fails, retry spatially rejected responses in order of
+        measured reference rows. Balance whole blocks by the area with usable
+        measurements for that response, then screen all responses on that design.
+        Only measurement availability is used to reassign blocks.
+
+    Raises:
+        ValueError: If no response passes screening on a supported design.
+    """
+    table = prepared.table
+    coverage = summarize_response_coverage(
+        table, response_names, response_names, configuration,
+    )
+    if coverage["status"].eq("fit").any():
+        return prepared, coverage
+
+    spatial = coverage.loc[coverage["status"].eq("insufficient_spatial_fold_support")]
+    reference = table.loc[table["usable_for_gam"] & table["reference_site"].eq(1)]
+    support_detail = ""
+    candidates = spatial.sort_values(
+        "defined_reference_rows", ascending=False, kind="stable",
+    )
+    for row in candidates.itertuples(index=False):
+        values = pd.to_numeric(reference[row.response], errors="coerce")
+        measured = reference.loc[np.isfinite(values), ["validation_block_id", "area_weight_m2"]]
+        by_block = measured.groupby("validation_block_id")["area_weight_m2"].sum()
+        if not support_detail:
+            block_unit = "block" if len(by_block) == 1 else "blocks"
+            support_detail = (
+                f"For {row.response}, the model found {len(measured)} usable reference "
+                f"pixels in {len(by_block)} spatial {block_unit} "
+                f"({configuration.validation_block_size_meters / 1000:g} km wide). "
+                f"Each of the {configuration.fold_count} validation groups needs at "
+                f"least 2 measured reference pixels and at least "
+                f"{max(2, configuration.spline_knot_count)} outside it for training. "
+                f"Choose reference sites covering at least {configuration.fold_count} "
+                "different blocks where the selected datasets have measurements. "
+            )
+        if len(by_block) < configuration.fold_count:
+            continue
+        blocks = prepared.block_summary
+        block_ids = blocks["validation_block_id"]
+        fold_by_block = _balance_block_areas(
+            blocks.assign(represented_reference_area_m2=block_ids.map(by_block).fillna(0)),
+            configuration.fold_count,
+        )
+        candidate_table = table.assign(
+            spatial_fold=table["validation_block_id"].map(fold_by_block).astype(np.int16)
+        )
+        candidate = summarize_response_coverage(
+            candidate_table, (row.response,), (row.response,), configuration,
+        )
+        if candidate["status"].eq("fit").any():
+            assigned = replace(
+                prepared, table=candidate_table,
+                block_summary=blocks.assign(
+                    spatial_fold=block_ids.map(fold_by_block).astype(np.int16),
+                ),
+            )
+            return assigned, summarize_response_coverage(
+                candidate_table, response_names, response_names, configuration,
+            )
+    reasons = ", ".join(
+        f"{row.response}={row.status}" for row in coverage.itertuples(index=False)
+    )
+    raise ValueError(f"{support_detail}None of the requested responses can be fit: {reasons}")
+
+
 def fit_habitat_condition(
     sample_table: pd.DataFrame,
     configuration: IntegrityConfiguration,
@@ -883,8 +977,9 @@ def fit_habitat_condition(
 ) -> FittedHabitatCondition:
     """Fit response models and their reference departure distribution from samples.
 
-    Prepare predictors and spatial folds once, screen the requested responses,
-    and fit each usable response with the existing spatial validation method.
+    Screen the requested responses and fit them on one shared set of spatial
+    folds. If all responses fail the original assignment, measured reference
+    area can rebalance whole blocks at the requested validation scale.
     Calibrate the combined departure distribution from reference rows with finite
     held-out standardized residuals for every fitted response. Background rows
     influence predictor coverage but never train a response or its distribution.
@@ -924,17 +1019,8 @@ def fit_habitat_condition(
     prepared = prepare_reference_condition_data(
         sample_table, configuration, predictor_names, categorical_predictor_name,
     )
-    coverage = summarize_response_coverage(
-        prepared.table, response_names, response_names, configuration,
-    )
+    prepared, coverage = _screen_reference_folds(prepared, response_names, configuration)
     fitted_names = tuple(coverage.loc[coverage["status"].eq("fit"), "response"])
-    if not fitted_names:
-        raise ValueError(
-            "None of the requested responses can be fit: "
-            + ", ".join(
-                f"{row.response}={row.status}" for row in coverage.itertuples(index=False)
-            )
-        )
     if progress is not None:
         progress("Preparing model samples", 1, 1)
 
