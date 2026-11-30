@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stdout
-from dataclasses import fields
+from dataclasses import fields, replace
 import io
 import subprocess
 import sys
@@ -313,6 +313,121 @@ class HabitatTrainingTest(unittest.TestCase):
             ("Calibrating reference departures", 0, 1),
             ("Calibrating reference departures", 1, 1),
         ])
+
+    def test_validates_whole_blocks_with_usable_reference_measurements(self) -> None:
+        """Recover an empty holdout and explain a selection confined to one block."""
+        sample, configuration = _fitting_sample()
+        block = sample["sampling_block_column"] // 2
+        reference = sample["reference_site"].eq(1)
+        # Blocks 0 and 3 occupy the same original holdout. One lacks usable
+        # predictors at reference sites, the other lacks response measurements.
+        sample.loc[reference & block.eq(0), ["elevation_m", "wetness"]] = np.nan
+        sample.loc[
+            reference & block.eq(3), ["canopy_fraction", "productivity"]
+        ] = np.nan
+        sample["missing_response"] = np.nan
+        arguments = dict(
+            predictor_names=("elevation_m", "wetness", "land_cover"),
+            categorical_predictor_name="land_cover",
+            response_names=(
+                "canopy_fraction", "productivity", "constant_response", "missing_response",
+            ),
+            covariance_shrinkage=0.1,
+        )
+        fitted = training.fit_habitat_condition(sample, configuration, **arguments)
+        self.assertEqual(tuple(fitted.responses), ("canopy_fraction", "productivity"))
+        table = fitted.prepared_data.table
+        blocks = fitted.prepared_data.block_summary.set_index("validation_block_id")
+        np.testing.assert_array_equal(
+            table["spatial_fold"], table["validation_block_id"].map(blocks["spatial_fold"])
+        )
+        self.assertEqual(int(blocks["sampled_reference_rows"].sum()), int(reference.sum()))
+        for response in fitted.responses.values():
+            held_out = table.loc[
+                table["reference_site"].eq(1) & np.isfinite(response.standardized_departure)
+            ]
+            counts = held_out.groupby("spatial_fold").size()
+            self.assertEqual(len(counts), configuration.fold_count)
+            self.assertGreaterEqual(counts.min(), 2)
+            np.testing.assert_array_equal(counts, response.fold_metrics["validation_reference_rows"])
+            self.assertFalse(held_out["validation_block_column"].isin([0, 3]).any())
+        self.assertEqual(
+            fitted.response_coverage.set_index("response")["status"].to_dict(),
+            {
+                "canopy_fraction": "fit",
+                "productivity": "fit",
+                "constant_response": "no_reference_variation",
+                "missing_response": "no_reference_values",
+            },
+        )
+
+        sample["sampling_block_column"] = 0
+        with self.assertRaisesRegex(
+            ValueError, r"1 spatial block \(2 km wide\).*3 validation groups"
+        ):
+            training.fit_habitat_condition(sample, configuration, **arguments)
+
+    def test_compact_reference_pixels_calibrate_on_held_out_patches(self) -> None:
+        """Calibrate compact sites using predictions from whole held-out patches."""
+        sample, configuration = _fitting_sample()
+        sample = sample.loc[sample["reference_site"].eq(1)].iloc[:16].copy()
+        sample["sampling_block_column"] = sample["sampling_block_row"] = 0
+        sample["row"], sample["column"] = np.divmod(np.arange(16), 4)
+        sample["elevation_m"] = sample["column"] + 0.3 * sample["row"]
+        sample["canopy_fraction"] = np.sin(np.arange(16)) + 0.2 * sample["elevation_m"]
+        arguments = dict(
+            predictor_names=("elevation_m", "wetness", "land_cover"),
+            categorical_predictor_name="land_cover", response_names=("canopy_fraction",),
+            covariance_shrinkage=0.1,
+        )
+        fitted = training.fit_habitat_condition(
+            sample, configuration, local_validation_pixel_size_meters=500, **arguments,
+        )
+        prepared = fitted.prepared_data
+        self.assertEqual(prepared.local_validation_block_pixels, 2)
+        by_patch = prepared.table.groupby([
+            prepared.table["row"] // 2, prepared.table["column"] // 2,
+        ])
+        self.assertEqual(by_patch["spatial_fold"].nunique().tolist(), [1, 1, 1, 1])
+        response = fitted.responses["canopy_fraction"]
+        self.assertTrue(np.isfinite(response.out_of_fold_expected).all())
+        self.assertEqual(response.fold_metrics["validation_reference_rows"].sum(), 16)
+        self.assertGreaterEqual(response.fold_metrics["validation_reference_rows"].min(), 2)
+        self.assertGreaterEqual(
+            response.fold_metrics["training_reference_rows"].min(), configuration.spline_knot_count,
+        )
+        # Across a regional grid boundary the same compact patch still qualifies.
+        # Changing only the response values in one holdout cannot train its predictions.
+        held_out = prepared.table["spatial_fold"].eq(1).to_numpy()
+        altered = sample.copy()
+        altered.loc[altered["column"] >= 2, "sampling_block_column"] = 2
+        altered.loc[held_out, "canopy_fraction"] += 10
+        independent = training.fit_habitat_condition(
+            altered, configuration, local_validation_pixel_size_meters=500, **arguments,
+        )
+        np.testing.assert_array_equal(
+            prepared.table["spatial_fold"], independent.prepared_data.table["spatial_fold"],
+        )
+        np.testing.assert_allclose(
+            response.out_of_fold_expected[held_out],
+            independent.responses["canopy_fraction"].out_of_fold_expected[held_out],
+        )
+        regional = replace(configuration, fold_count=5, spline_knot_count=6)
+        minimum = training.fit_habitat_condition(
+            sample.iloc[:8], regional, local_validation_pixel_size_meters=500, **arguments,
+        )
+        metrics = minimum.responses["canopy_fraction"].fold_metrics
+        self.assertEqual(metrics["validation_reference_rows"].tolist(), [2, 2, 2, 2])
+        self.assertEqual(metrics["training_reference_rows"].tolist(), [6, 6, 6, 6])
+        with self.assertRaisesRegex(ValueError, "7 usable reference pixels"):
+            training.fit_habitat_condition(
+                sample.iloc[:7], regional, local_validation_pixel_size_meters=500, **arguments,
+            )
+        altered.loc[altered["column"] >= 2, "sampling_block_column"] = 8
+        with self.assertRaisesRegex(ValueError, "insufficient_spatial_fold_support"):
+            training.fit_habitat_condition(
+                altered, configuration, local_validation_pixel_size_meters=500, **arguments,
+            )
 
     def test_matches_cli_models_diagnostics_and_reference_calibration(self) -> None:
         """Fit the same table through the callable and the existing CLI workflow."""
