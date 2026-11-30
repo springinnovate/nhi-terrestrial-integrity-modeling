@@ -16,7 +16,7 @@ from rasterio.windows import Window, transform as window_transform
 from shapely.geometry import MultiPolygon, Polygon, mapping
 
 from .habitat_condition import (
-    FLOAT_NODATA, STATUS_NODATA, RasterResponseModels, predict_raster_window,
+    FLOAT_NODATA, RasterResponseModels, inference_status_encoding, predict_raster_window,
 )
 from .habitat_training import FittedHabitatCondition, IntegrityConfiguration, fit_habitat_condition
 from .prepared_rasters import RasterBand, open_prepared_rasters
@@ -27,8 +27,9 @@ from .prepared_sampling import sample_prepared_rasters
 class HabitatConditionRun:
     """Completed Habitat condition maps and the fit used to calculate them.
 
-    All rasters share the source-aligned AOI crop. Float rasters use float32/-9999;
-    status uses uint8/255. Response bands follow ``fitted.responses``.
+    All rasters share the source-aligned AOI crop. Float rasters use float32/-9999.
+    The status raster uses uint8/255 for up to 254 fitted predictors and widens
+    according to ``inference_status_encoding``. Response bands follow ``fitted.responses``.
 
     Attributes:
         fitted: Existing sample, coverage, validation and calibration diagnostics,
@@ -40,8 +41,8 @@ class HabitatConditionRun:
         standardized_deviation: Departures divided by held-out reference RMSE.
         inference_status: Two bands: prediction status and missing-predictor count.
             Status is 0 outside assessment, 1 for insufficient predictors, 2 for
-            predicted pixels, and 255 outside the AOI. Missing counts are 255
-            outside assessment.
+            predicted pixels, and the raster's NoData outside the AOI. Missing
+            counts are NoData outside assessment.
     """
 
     fitted: FittedHabitatCondition
@@ -162,6 +163,7 @@ def run_habitat_condition(
             )
             response_names = tuple(fitted.responses)
             predictor_indices = [reader.band_names.index(name) for name in fitted.predictor_names]
+            status_dtype, status_nodata = inference_status_encoding(len(fitted.predictor_names))
             response_indices = [reader.band_names.index(name) for name in response_names]
             response_models = RasterResponseModels(
                 tuple(response.model for response in fitted.responses.values())
@@ -187,8 +189,8 @@ def run_habitat_condition(
                 ):
                     destination = outputs.enter_context(rasterio.open(
                         path, "w", driver="GTiff", width=width, height=height,
-                        count=len(descriptions), dtype="uint8" if is_status else "float32",
-                        nodata=STATUS_NODATA if is_status else FLOAT_NODATA,
+                        count=len(descriptions), dtype=status_dtype if is_status else "float32",
+                        nodata=status_nodata if is_status else FLOAT_NODATA,
                         crs=reader.crs, transform=window_transform(crop, reader.transform),
                         compress="deflate", predictor=2 if is_status else 3,
                         tiled=True, blockxsize=256, blockysize=256, interleave="band",
@@ -203,7 +205,7 @@ def run_habitat_condition(
                 )
                 status.update_tags(
                     status_0="outside assessment", status_1="insufficient predictors",
-                    status_2="predicted", status_255="outside AOI",
+                    status_2="predicted", **{f"status_{status_nodata}": "outside AOI"},
                 )
                 completed = 0
                 for row in range(0, height, window_size_pixels):

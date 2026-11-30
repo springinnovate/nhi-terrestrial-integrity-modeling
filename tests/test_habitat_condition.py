@@ -249,6 +249,51 @@ class RasterPredictionTests(unittest.TestCase):
                     self.assertEqual(wanted.dtype, actual.dtype)
                     np.testing.assert_array_equal(actual, wanted)
 
+    def test_wide_window_preserves_missing_counts_and_rejects_sparse_pixels(self) -> None:
+        """Distinguish counts near the byte limit from each other and from NoData."""
+        names = tuple(f"predictor_{i}" for i in range(257))
+        training = pd.DataFrame(np.arange(12)[:, None] + np.arange(257), columns=names)
+        medians = training.median().to_dict()
+        training["response"] = np.arange(12) ** 2
+        training["area_weight_m2"] = 1.0
+        model = habitat_condition.fit_response_model(
+            training, "response", names, None, medians, spline_knot_count=3, ridge_alpha=1.,
+        )
+        predictors = np.ones((257, 1, 6))
+        for column, missing in enumerate((254, 255, 256)):
+            predictors[:missing, 0, column] = np.nan
+        result = habitat_condition.predict_raster_window(
+            predictors, np.ones((1, 1, 6)), predictor_names=names,
+            response_names=("response",), response_models=(model,), reference_rmses=(1.,),
+            reference_distribution=self.distribution,
+            aoi_pixel_mask=np.array([[True, True, True, True, True, False]]),
+            reference_pixel_mask=np.zeros((1, 6), dtype=bool),
+            assessment_pixel_mask=np.array([[True, True, True, True, False, True]]),
+            maximum_predictor_missing_fraction=.2,
+        )
+        np.testing.assert_array_equal(
+            result.departure_percentile != habitat_condition.FLOAT_NODATA,
+            [[False, False, False, True, False, False]],
+        )
+        np.testing.assert_array_equal(result.inference_status[:, 0], [
+            [1, 1, 1, 2, 0, 65535],
+            [254, 255, 256, 0, 65535, 65535],
+        ])
+        self.assertEqual(result.inference_status.dtype, np.uint16)
+
+    def test_status_encoding_reserves_nodata_at_integer_boundaries(self) -> None:
+        """All representable missing counts remain distinct from the sentinel."""
+        for predictor_count, expected in (
+            (254, ("uint8", 255)),
+            (255, ("uint16", 65535)),
+            (65534, ("uint16", 65535)),
+            (65535, ("uint32", 4294967295)),
+            (4294967294, ("uint32", 4294967295)),
+            (4294967295, ("int64", -1)),
+        ):
+            with self.subTest(predictor_count=predictor_count):
+                self.assertEqual(habitat_condition.inference_status_encoding(predictor_count), expected)
+
     def test_window_shares_only_equivalent_fitted_transformations(self) -> None:
         """Reuse one matrix per learned transform while preserving all outputs."""
         x = np.arange(12, dtype=np.float64)

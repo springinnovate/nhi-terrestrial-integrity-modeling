@@ -22,6 +22,16 @@ STATUS_INSUFFICIENT_PREDICTORS = 1
 STATUS_PREDICTED = 2
 
 
+def inference_status_encoding(predictor_count: int) -> tuple[str, int]:
+    """Choose a GeoTIFF integer type with a NoData value outside 0..predictor_count."""
+    for dtype in ("uint8", "uint16", "uint32"):
+        nodata = np.iinfo(dtype).max
+        if predictor_count < nodata:
+            return dtype, nodata
+    # -1 is exactly representable in GDAL metadata for stacks beyond uint32.
+    return "int64", -1
+
+
 class FittedResponseModel(TypedDict):
     """Predictor definitions and fitted estimators needed to predict one response.
 
@@ -497,11 +507,12 @@ class RasterWindowPrediction:
             percentiles against the reference distribution; higher means farther
             from reference conditions. Reference pixels and incomplete response
             vectors remain FLOAT_NODATA.
-        inference_status: Uint8 (2, rows, columns) array: prediction status, then
-            missing-predictor count. Status is STATUS_NODATA outside the AOI,
+        inference_status: Integer (2, rows, columns) array: prediction status, then
+            missing-predictor count. Status is NoData outside the AOI,
             STATUS_OUTSIDE_TARGET outside assessment, STATUS_INSUFFICIENT_PREDICTORS
             when missingness exceeds the allowed fraction, or STATUS_PREDICTED.
-            Missing counts are STATUS_NODATA outside assessment. All other
+            Missing counts are NoData outside assessment. The type and NoData
+            value come from ``inference_status_encoding``. All other
             uncalculated float outputs use FLOAT_NODATA.
     """
 
@@ -575,7 +586,7 @@ def predict_raster_window(
     missing_predictor_counts = np.count_nonzero(
         ~predictor_value_validity,
         axis=0,
-    ).astype(np.uint8)
+    )
     if assessment_pixel_mask is None:
         target_pixel_mask = aoi_pixel_mask & np.any(
             predictor_value_validity,
@@ -604,18 +615,19 @@ def predict_raster_window(
         FLOAT_NODATA,
         dtype=np.float32,
     )
+    status_dtype, status_nodata = inference_status_encoding(predictor_count)
     status_output = np.full(
         window_shape,
-        STATUS_NODATA,
-        dtype=np.uint8,
+        status_nodata,
+        dtype=status_dtype,
     )
     status_output[aoi_pixel_mask] = STATUS_OUTSIDE_TARGET
     status_output[target_pixel_mask] = STATUS_INSUFFICIENT_PREDICTORS
     status_output[usable_pixel_mask] = STATUS_PREDICTED
     imputation_output = np.full(
         window_shape,
-        STATUS_NODATA,
-        dtype=np.uint8,
+        status_nodata,
+        dtype=status_dtype,
     )
     imputation_output[target_pixel_mask] = missing_predictor_counts[
         target_pixel_mask
