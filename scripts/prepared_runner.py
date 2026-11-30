@@ -169,8 +169,8 @@ def run_habitat_condition(
         assessment_mask: Optional binary target mask, aligned by the reader using
             nearest resampling. It limits prediction, never sample selection.
         progress: Optional phase/completed/total callback passed through sampling
-            and fitting. Prediction reports 0 then each written window. Raising
-            cancels further work; all handles close and this run's files are removed.
+            and fitting. Prediction counts every output-grid window, including empty
+            windows. Raising cancels the run and removes its output files.
         output_compression_threads: Use 1 (default) when the job has one CPU or
             shares an unspecified allocation. Pass 2 when the caller grants this
             job capacity for parallel lossless TIFF compression. This setting
