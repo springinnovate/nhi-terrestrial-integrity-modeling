@@ -227,6 +227,47 @@ a low score, the signed error for each response tells you which observations
 were above or below expectation. Identifying the ecological cause requires
 local evidence. [Model fitting and validation](scripts/habitat_training.py) · [Distance and raster prediction](scripts/habitat_condition.py)
 
+### Where the reference environments support a prediction
+
+The companion environmental applicability map asks whether the reference sites
+provided examples of a pixel's combination of environmental conditions. A site
+can have well-represented climate and soils while its vegetation differs from
+what the model expects there.
+
+The model uses the reference sample behind the combined similarity score,
+keeping measured values for every retained predictor. It finds the nearest
+reference environment within the same landform when a landform was selected.
+Distance is the root mean square difference across varying continuous
+predictors, each divided by its represented-area-weighted reference standard
+deviation. To calibrate the map, every held-out reference pixel is compared
+with reference pixels in the other spatial folds, using their scales. The
+cutoff is the area-weighted 95th percentile of the finite held-out distances.
+The full reference sample supplies the lookup for mapping. This adapts the
+predictor-space comparison of [Meyer and Pebesma (2021)](https://doi.org/10.1111/2041-210X.13650).
+
+`environmental_applicability.tif` has two Float32 bands, accessible from the
+Python runner as `result.environmental_applicability`. The CLI prefixes this
+filename with the analysis name.
+
+| Band | Values |
+| --- | --- |
+| 1 · Environmental applicability | **1** within the cutoff, **0** outside support, **2** unknown. A new landform or a change to a predictor constant during training is outside support. Missing inputs give unknown support. |
+| 2 · Nearest reference environmental distance | Zero is an exact match. Larger distances indicate more dissimilar measured environments. NoData means a distance could not be measured. The dataset tag `distance_cutoff_95` records the cutoff. |
+
+Both bands use −9999 for NoData outside the assessment and on reference
+pixels. Applicability needs only environmental inputs at the assessment pixel.
+If no held-out distance could be measured, comparable pixels have unknown
+support and retain their measured distance. Older compact fits without
+environmental calibration produce unknown support when reapplied.
+
+The 95th percentile describes environmental coverage. For evidence about
+accuracy, the calibration also reports area-weighted mean absolute prediction
+error for each vegetation response, in its original units, by quarter of
+held-out distance. See `result.fitted.environmental_applicability.validation`
+or the `environmental_applicability.validation` entry in the CLI inference
+metadata. The CLI similarity PNG hatches cells where a majority of scored
+source pixels fall outside environmental support.
+
 ### Google Earth Engine datasets
 
 The supplied Earth Engine configuration defines 20 candidate environmental
@@ -337,12 +378,12 @@ AOI in that CRS, the fitting settings and a new output directory. If a predictor
 is categorical, pass its name as `categorical_predictor_name`. Omit that argument
 for continuous-only models. An optional assessment mask
 limits which pixels get predictions. The result includes paths to the
-similarity, expected-response, raw-deviation, standardized-deviation and status
+similarity, environmental applicability, expected-response, raw-deviation, standardized-deviation and status
 GeoTIFFs. [Parameters and return values](scripts/prepared_runner.py) · [Runnable examples](tests/test_prepared_runner.py)
 
 Pass `allow_local_validation=True` when the reference sites may support fewer than the configured number of regional holdouts. For separated sites the runner tries fewer groups of whole regional blocks. It can also hold out smaller square patches within the reference area. The fitted block summary records the groups used. For smaller patches, `result.fitted.prepared_data.local_validation_block_pixels` gives the width in raster cells. These checks measure predictive accuracy within the sampled sites.
 
-Each of the five output GeoTIFFs uses one compression thread by default. Set
+Each of the six output GeoTIFFs uses one compression thread by default. Set
 `output_compression_threads=2` to use two threads per output when two CPUs are
 available. This setting overrides GDAL's global thread count for these files.
 Allow for the total CPU demand when running simultaneous jobs.
@@ -358,7 +399,7 @@ rasters to verify their pixels and masks. Two workers trade additional memory
 and first-window latency for lower total prediction time on these stacks.
 
 When only the assessment mask changes, use the fit from a completed run to
-produce all five maps for the new mask. The calibration holds the learned
+produce all six maps for the new mask. The calibration holds the learned
 predictor transformations, response regressions, held-out error scales,
 reference distribution and missingness cutoff.
 
@@ -656,7 +697,7 @@ The command validates the configured cache manifest, processes each source tile 
 fixed windows, and writes directly into stitched GeoTIFFs without loading the AOI or
 outputs into memory. The output grid is the smallest cache-aligned rectangle around
 the AOI; pixels outside the exact AOI are nodata. A fingerprinted checkpoint records
-a tile only after all five raster products are written, so rerunning after an
+a tile only after all six raster products are written, so rerunning after an
 interruption skips compatible completed tiles. Changing raster-effective TOML values,
 covariance shrinkage, the AOI or mask, source-tile bytes, models, or reference
 calibration invalidates that checkpoint. Operational changes to
@@ -678,7 +719,7 @@ the parent writes that result, so serialized output cannot leave the correspondi
 worker idle. Stitched GeoTIFF writes and checkpoint updates stay in the parent process
 for file safety. Completed results are flushed and checkpointed in fixed batches of
 four tiles, independently of the active worker count. This amortizes reopening the
-five rasters while preventing a larger worker pool from also creating a larger parent
+six rasters while preventing a larger worker pool from also creating a larger parent
 write buffer. Each worker still needs private memory for its active model calculation,
 so choose `worker_count` according to available system commit as well as CPU cores.
 On Windows, committed memory can be nearly exhausted while Task Manager still shows
@@ -701,6 +742,7 @@ Outputs under `outputs/reference_condition_inference/<analysis_name>` include:
 - `<analysis_name>_standardized_deviation.tif`
 - `<analysis_name>_reference_departure_percentile.tif`
 - `<analysis_name>_inference_status.tif`
+- `<analysis_name>_environmental_applicability.tif`
 - `<analysis_name>_mean_absolute_standardized_deviation.png`
 - `<analysis_name>_reference_similarity.png`
 - `<analysis_name>_inference_report.md`
@@ -753,7 +795,7 @@ the central 50% of represented reference departures from the 50th-90th, 90th-95t
 95th-99th, and beyond-99th percentile ranges. The figure defines `S_i` directly as
 the represented reference-site area with a larger combined observed-versus-expected
 vegetation difference than the mapped pixel; the report retains the `P_i` derivation.
-The figure footer also identifies the five machine-readable GeoTIFF outputs by their
+The figure footer also identifies the six machine-readable GeoTIFF outputs by their
 complete filenames and roles in the inference workflow.
 
 Both PNGs show reference calibration pixels in pale blue and exclude them from the

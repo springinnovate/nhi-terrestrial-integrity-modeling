@@ -141,7 +141,8 @@ model.predict_raster_window(
     reference_pixel_mask=np.zeros((2, 2), dtype=bool),
     assessment_pixel_mask=None, maximum_predictor_missing_fraction=.5)
 for name in sys.modules:
-    assert not (name.startswith("scripts.") and name != "scripts.habitat_condition"), name
+    assert not (name.startswith("scripts.") and name not in
+                {"scripts.habitat_condition", "scripts.environmental_applicability"}), name
     assert name.split(".")[0] not in {"matplotlib", "rasterio", "ee", "tomllib"}, name
 '''
         result = subprocess.run(

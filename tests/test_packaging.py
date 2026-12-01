@@ -22,7 +22,7 @@ class PackagingTests(unittest.TestCase):
         repository = Path(__file__).resolve().parents[1]
         package = "nhi_terrestrial_integrity_modeling"
         modules = {
-            "analysis_config", "earth_engine_stack",
+            "analysis_config", "earth_engine_stack", "environmental_applicability",
             "habitat_condition", "habitat_training", "prepared_rasters",
             "prepared_runner", "prepared_sampling", "spatial_sampling",
         }
@@ -145,7 +145,7 @@ result = run_habitat_condition(
     categorical_predictor_name='category', samples_per_class_per_block=100, random_seed=17,
     tile_size_pixels=8, window_size_pixels=5, covariance_shrinkage=.1)
 for field in ('reference_similarity', 'expected_reference', 'observed_minus_expected',
-              'standardized_deviation', 'inference_status'):
+              'standardized_deviation', 'inference_status', 'environmental_applicability'):
     assert getattr(result, field).is_file(), field
 with rasterio.open(result.reference_similarity) as source:
     values = source.read(1, masked=True)

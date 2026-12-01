@@ -10,6 +10,7 @@ import pandas as pd
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 
 from . import habitat_condition
+from .environmental_applicability import EnvironmentalApplicability, ReferenceEnvironments
 
 
 REGRESSION_METRIC_NAMES = (
@@ -888,6 +889,63 @@ class FittedHabitatCondition:
     responses: dict[str, ValidatedResponseModel]
     reference_distribution: habitat_condition.ReferenceDepartureDistribution
     maximum_predictor_missing_fraction: float | None = None
+    environmental_applicability: EnvironmentalApplicability | None = None
+
+
+def fit_environmental_applicability(
+    joint_reference_rows: pd.DataFrame, predictor_names: tuple[str, ...],
+    categorical_predictor_name: str | None, response_errors: pd.DataFrame,
+) -> EnvironmentalApplicability:
+    """Calibrate distances on the selected spatial folds and summarize raw errors in response units.
+
+    Rows are the joint score's reference calibration set in the same order as
+    response_errors. Predictor names follow raster order (optional landform last).
+    Incomplete environmental records cannot serve as measured analogues.
+    """
+    predictors = joint_reference_rows.loc[:, predictor_names].to_numpy(dtype=np.float64)
+    area = joint_reference_rows["area_weight_m2"].to_numpy(dtype=np.float64)
+    folds = joint_reference_rows["spatial_fold"].to_numpy()
+    complete = np.isfinite(predictors).all(axis=1)
+    has_landform = categorical_predictor_name is not None
+    distances = np.full(len(predictors), np.nan)
+    for fold in np.unique(folds[complete]):
+        training = complete & (folds != fold)
+        held_out = complete & (folds == fold)
+        if training.any():
+            lookup = ReferenceEnvironments.fit(predictors[training], area[training], has_landform)
+            distances[held_out] = lookup.distances(predictors[held_out])
+
+    comparable = np.isfinite(distances)
+    cutoff = None
+    summaries = []
+    if comparable.any():
+        q1, q2, q3, cutoff = weighted_quantiles(
+            distances[comparable], area[comparable], [.25, .5, .75, .95],
+        ).tolist()
+        quarters = np.searchsorted([q1, q2, q3], distances)
+        absolute_errors = np.abs(response_errors.to_numpy(dtype=np.float64))
+        for quarter in range(4):
+            rows = comparable & (quarters == quarter)
+            mean_errors = {}
+            if rows.any():
+                means = np.average(absolute_errors[rows], axis=0, weights=area[rows])
+                mean_errors = dict(zip(response_errors.columns, means.tolist()))
+            summaries.append({
+                "quarter": quarter + 1, "reference_pixels": int(rows.sum()),
+                "area_m2": float(area[rows].sum()), "mean_absolute_error": mean_errors,
+            })
+    reference = None
+    if complete.any():
+        reference = ReferenceEnvironments.fit(predictors[complete], area[complete], has_landform)
+    return EnvironmentalApplicability(reference, cutoff, {
+        "joint_reference_pixels": len(predictors),
+        "complete_environment_pixels": int(complete.sum()),
+        "comparable_holdout_pixels": int(comparable.sum()),
+        "comparable_holdout_area_m2": float(area[comparable].sum()),
+        "novel_holdout_pixels": int(np.isposinf(distances).sum()),
+        "unknown_holdout_pixels": int(np.isnan(distances).sum()),
+        "error_by_distance_quarter": summaries,
+    })
 
 
 def _validation_designs(
@@ -1191,15 +1249,23 @@ def fit_habitat_condition(
         prepared.table.loc[complete_reference, "area_weight_m2"].to_numpy(dtype=np.float64),
         covariance_shrinkage,
     )
+    predictor_order = habitat_condition.ordered_predictor_names(
+        prepared.continuous_predictor_names, categorical_predictor_name,
+    )
+    applicability = fit_environmental_applicability(
+        prepared.table.loc[complete_reference], predictor_order, categorical_predictor_name,
+        pd.DataFrame({
+            name: model.observed_minus_expected[complete_reference] for name, model in responses.items()
+        }),
+    )
     if progress is not None:
         progress("Calibrating reference departures", 1, 1)
     return FittedHabitatCondition(
         prepared_data=prepared,
-        predictor_names=habitat_condition.ordered_predictor_names(
-            prepared.continuous_predictor_names, categorical_predictor_name,
-        ),
+        predictor_names=predictor_order,
         response_coverage=coverage,
         responses=responses,
         reference_distribution=distribution,
         maximum_predictor_missing_fraction=configuration.maximum_row_missing_fraction,
+        environmental_applicability=applicability,
     )

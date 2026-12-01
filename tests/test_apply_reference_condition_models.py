@@ -150,6 +150,12 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         pd.DataFrame(
             {
                 "reference_site": [1, 1, 1, 1, 1, 0],
+                "spatial_fold": [1, 1, 2, 2, 3, 3],
+                self.predictor_names[0]: [2, 3, 4, 5, 3, 90],
+                self.predictor_names[1]: [10, 11, 12, 13, 11, 90],
+                self.predictor_names[2]: [1, 1.2, 1.4, 1.5, 1.2, 90],
+                self.predictor_names[3]: [3, 3.3, 3.4, 3.6, 3.3, 90],
+                self.predictor_names[4]: [1, 2, 1, 2, 1, 3],
                 "area_weight_m2": [1_000, 1_000, 1_000, 1_000, 2_000, 1_000_000],
                 "d02_standardized_deviation_oof": [-1, -1, 1, 1, 0, 100],
                 "d11_standardized_deviation_oof": [-1, 1, -1, 1, 0, 100],
@@ -377,6 +383,8 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         self.assertEqual(5, calibration.reference_row_count)
         self.assertEqual(5, calibration.complete_reference_row_count)
         self.assertEqual(6_000.0, calibration.complete_reference_area_m2)
+        self.assertGreater(calibration.applicability.cutoff, 0)
+        self.assertEqual(calibration.applicability.validation["joint_reference_pixels"], 5)
 
     def test_cli_rejects_legacy_positional_raster_stack(self) -> None:
         """Require TOML cache inputs instead of a monolithic GeoTIFF."""
@@ -644,6 +652,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         similarity_figure_metadata = metadata["reference_departure_percentile"][
             "similarity_figure"
         ]
+        self.assertGreater(similarity_figure_metadata["hatched_display_cells"], 0)
         self.assertEqual(
             r"Reference similarity ($S_i$)",
             similarity_figure_metadata["color_bar_label"],
@@ -674,6 +683,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
                     "synthetic_prairie_standardized_deviation.tif"
                 ),
                 "inference_status": "synthetic_prairie_inference_status.tif",
+                "environmental_applicability": "synthetic_prairie_environmental_applicability.tif",
             },
             similarity_figure_metadata["related_geotiffs"],
         )
@@ -728,6 +738,29 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
             )
         self.assertEqual(summary.predicted_pixels, resumed_summary.predicted_pixels)
         self.assertIn("2 resumed from checkpoint", resumed_output.getvalue())
+
+    def test_maps_environment_when_every_assessed_pixel_lacks_a_response(self) -> None:
+        """A mask containing only the missing-response pixel still produces a complete inference run."""
+        mask = np.zeros((4, 5), dtype=np.uint8)
+        mask[0, 2] = 1
+        path = self.temporary_path / "missing-response-target.tif"
+        with rasterio.open(path, "w", driver="GTiff", width=5, height=4, count=1,
+                           dtype="uint8", crs="EPSG:6933", transform=self.transform) as dataset:
+            dataset.write(mask, 1)
+        configuration = replace(self.analysis_configuration, inference=replace(
+            self.analysis_configuration.inference, application_mask_path=path, worker_count=1,
+        ))
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = run_reference_condition_inference(
+                configuration, self.model_run_directory, output_directory=self.temporary_path / "env-only",
+                show_progress=False, analysis_cache_tiles=self.analysis_cache_tiles,
+            )
+        with rasterio.open(summary.environmental_applicability_path) as dataset:
+            classes = dataset.read(1, masked=True)
+            self.assertEqual(classes.count(), 1)
+            self.assertEqual(classes[0, 2], 0)  # Landform 3 appeared only in the background.
+            self.assertTrue(dataset.read(2, masked=True).mask[0, 2])
+        self.assertEqual(summary.departure_percentile_pixels, 0)
 
     def test_resumes_after_a_tile_failure(self) -> None:
         """Checkpoint complete write batches and retry an interrupted batch."""

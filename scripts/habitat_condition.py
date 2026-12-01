@@ -14,6 +14,8 @@ from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import OneHotEncoder, SplineTransformer
 
+from .environmental_applicability import EnvironmentalApplicability, applicability_window
+
 
 FLOAT_NODATA = -9999.0
 STATUS_NODATA = 255
@@ -514,6 +516,9 @@ class RasterWindowPrediction:
             Missing counts are NoData outside assessment. The type and NoData
             value come from ``inference_status_encoding``. All other
             uncalculated float outputs use FLOAT_NODATA.
+        environmental_applicability: Two float bands giving environmental support
+            class and nearest measured reference distance. Reference pixels and
+            pixels outside assessment have FLOAT_NODATA in both bands.
     """
 
     expected_reference: np.ndarray
@@ -521,6 +526,7 @@ class RasterWindowPrediction:
     standardized_deviation: np.ndarray
     departure_percentile: np.ndarray
     inference_status: np.ndarray
+    environmental_applicability: np.ndarray
 
 
 def predict_raster_window(
@@ -532,6 +538,7 @@ def predict_raster_window(
     response_models: tuple[FittedResponseModel, ...] | RasterResponseModels,
     reference_rmses: tuple[float, ...],
     reference_distribution: ReferenceDepartureDistribution,
+    environmental_applicability: EnvironmentalApplicability | None = None,
     aoi_pixel_mask: np.ndarray,
     reference_pixel_mask: np.ndarray,
     assessment_pixel_mask: np.ndarray | None,
@@ -558,6 +565,8 @@ def predict_raster_window(
         reference_rmses: Positive, finite cross-validated reference RMSEs in
             response order, established by the fitting or model-loading caller.
         reference_distribution: Fitted distance and empirical percentile model.
+        environmental_applicability: Lookup and held-out cutoff for environmental support.
+            Older calibrations yield unknown support throughout the assessment.
         aoi_pixel_mask: Boolean mask selecting the exact analysis area.
         reference_pixel_mask: Boolean mask identifying valid reference pixels
             inside that area. Their combined percentiles are left as NoData.
@@ -699,4 +708,9 @@ def predict_raster_window(
         standardized_deviation=standardized_output,
         departure_percentile=percentile_output,
         inference_status=np.stack([status_output, imputation_output]),
+        environmental_applicability=applicability_window(
+            environmental_applicability, predictor_values,
+            aoi_pixel_mask & ~reference_pixel_mask if assessment_pixel_mask is None
+            else target_pixel_mask & ~reference_pixel_mask, FLOAT_NODATA,
+        ),
     )
