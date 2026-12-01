@@ -215,6 +215,7 @@ class PreparedRunnerTests(unittest.TestCase):
                     fitted.reference_distribution, self.directory / "unused-predictions.parquet",
                     response_names, 0.1, int(reference_rows.sum()), int(complete.sum()),
                     float(weights[reference_rows].sum()), float(weights[complete].sum()),
+                    fitted.environmental_applicability,
                 )
                 calculated = calculate_inference_tile(
                     CachedRasterTile(
@@ -241,6 +242,8 @@ class PreparedRunnerTests(unittest.TestCase):
                 )
                 for path, expected, descriptions, nodata in (
                     (run.reference_similarity, similarity[None], ("Reference similarity",), -9999),
+                    (run.environmental_applicability, prediction.environmental_applicability,
+                     ("Environmental applicability", "Nearest reference environmental distance"), -9999),
                     (run.expected_reference, prediction.expected_reference, response_names, -9999),
                     (run.observed_minus_expected, prediction.observed_minus_expected, response_names, -9999),
                     (run.standardized_deviation, prediction.standardized_deviation, response_names, -9999),
@@ -364,7 +367,7 @@ class PreparedRunnerTests(unittest.TestCase):
             self.assertEqual(source.nodata, 65535)
             self.assertEqual(source.tags()["status_65535"], "outside AOI")
 
-    def test_bounds_compression_for_all_five_complete_lossless_outputs(self) -> None:
+    def test_bounds_compression_for_all_complete_lossless_outputs(self) -> None:
         """Respect each run's CPU budget and reopen equivalent masked, ordered TIFFs."""
 
         results = []
@@ -387,7 +390,7 @@ class PreparedRunnerTests(unittest.TestCase):
             ]
             self.assertEqual(
                 [call.kwargs.get("NUM_THREADS") for call in writers],
-                [str(requested or 1)] * 5,
+                [str(requested or 1)] * 6,
             )
             results.append(result)
 
@@ -455,10 +458,10 @@ class PreparedRunnerTests(unittest.TestCase):
         self, first_run: HabitatConditionRun,
         second_run: HabitatConditionRun | prepared_runner.HabitatConditionMaps,
     ) -> None:
-        """Compare the five rasters' grids, semantics, masks and all stored values."""
+        """Compare the rasters' grids, semantics, masks and all stored values."""
         for name in (
             "reference_similarity", "expected_reference", "observed_minus_expected",
-            "standardized_deviation", "inference_status",
+            "standardized_deviation", "inference_status", "environmental_applicability",
         ):
             with (
                 self.subTest(output=name),

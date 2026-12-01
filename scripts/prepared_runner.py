@@ -19,6 +19,7 @@ from rasterio.features import geometry_mask, geometry_window
 from rasterio.windows import Window, transform as window_transform
 from shapely.geometry import MultiPolygon, Polygon, mapping
 
+from .environmental_applicability import BAND_NAMES, EnvironmentalApplicability, raster_tags
 from .habitat_condition import (
     FLOAT_NODATA, FittedResponseModel, RasterResponseModels, RasterWindowPrediction,
     ReferenceDepartureDistribution, inference_status_encoding, predict_raster_window,
@@ -48,6 +49,7 @@ class CalibratedHabitatFit:
     reference_rmses: tuple[float, ...]
     reference_distribution: ReferenceDepartureDistribution
     maximum_predictor_missing_fraction: float
+    environmental_applicability: EnvironmentalApplicability | None = None
 
     @classmethod
     def from_fitted(
@@ -80,17 +82,23 @@ class CalibratedHabitatFit:
             ),
             reference_distribution=fitted.reference_distribution,
             maximum_predictor_missing_fraction=cutoff,
+            environmental_applicability=fitted.environmental_applicability,
         )
 
 
 class HabitatConditionMaps(NamedTuple):
-    """Paths to the primary similarity map and four diagnostic GeoTIFFs."""
+    """Map paths. The original five positional entries can still be unpacked."""
 
     reference_similarity: Path
     expected_reference: Path
     observed_minus_expected: Path
     standardized_deviation: Path
     inference_status: Path
+
+    @property
+    def environmental_applicability(self) -> Path:
+        """Path to the class and nearest-reference distance GeoTIFF."""
+        return self.reference_similarity.with_name("environmental_applicability.tif")
 
 
 @dataclass(frozen=True)
@@ -121,6 +129,11 @@ class HabitatConditionRun:
     observed_minus_expected: Path
     standardized_deviation: Path
     inference_status: Path
+
+    @property
+    def environmental_applicability(self) -> Path:
+        """Path to the class and nearest-reference distance GeoTIFF."""
+        return self.reference_similarity.with_name("environmental_applicability.tif")
 
 
 def run_habitat_condition(
@@ -179,7 +192,7 @@ def run_habitat_condition(
         output_compression_threads: Use 1 (default) when the job has one CPU or
             shares an unspecified allocation. Pass 2 when the caller grants this
             job capacity for parallel lossless TIFF compression. This setting
-            applies only to the five output writers.
+            applies to all six output writers.
         prediction_workers: Use 1 (default) for serial calculation or 2 for a
             job with two CPUs and one inner BLAS thread. The calling thread
             reads inputs, writes rasters and reports progress in window order.
@@ -189,7 +202,7 @@ def run_habitat_condition(
             For a smaller patch, the fit also records its side in raster pixels.
 
     Returns:
-        Five completed GeoTIFF paths and the existing fitted result. The output grid
+        Six completed GeoTIFF maps and the fitted result. The output grid
         is the AOI's pixel bounding rectangle clipped to the source. Exact polygon
         masking leaves pixels outside the AOI as NoData. Inputs must remain unchanged
         during the call; their grids and metadata are admitted once by the reader.
@@ -251,7 +264,7 @@ def apply_habitat_condition(
     output_compression_threads: int = 1,
     prediction_workers: int = 1,
 ) -> HabitatConditionMaps:
-    """Write all five maps using the calibration from a previous fit.
+    """Write the maps using the calibration from a previous fit.
 
     Supply the same ordered predictor and response selections used for fitting,
     including any bands the model screened out. Only the assessment mask and
@@ -372,6 +385,7 @@ def _write_calibrated_maps(
             (result.observed_minus_expected, response_names, False),
             (result.standardized_deviation, response_names, False),
             (result.inference_status, ("Prediction status", "Missing predictor count"), True),
+            (result.environmental_applicability, BAND_NAMES, False),
         ):
             destination = outputs.enter_context(rasterio.open(
                 path, "w", driver="GTiff", width=width, height=height,
@@ -384,7 +398,8 @@ def _write_calibrated_maps(
             ))
             destination.descriptions = descriptions
             writers.append(destination)
-        similarity, expected, departure, standardized, status = writers
+        similarity, expected, departure, standardized, status, applicability = writers
+        applicability.update_tags(**raster_tags(calibration.environmental_applicability))
         similarity.update_tags(
             interpretation="1 - reference departure percentile; higher is more reference-like",
             reference_pixels="nodata", value_minimum="0", value_maximum="1",
@@ -420,6 +435,7 @@ def _write_calibrated_maps(
                         predictor_names=calibration.predictor_names, response_names=response_names,
                         response_models=response_models, reference_rmses=calibration.reference_rmses,
                         reference_distribution=calibration.reference_distribution,
+                        environmental_applicability=calibration.environmental_applicability,
                         aoi_pixel_mask=inside, reference_pixel_mask=inside & data.reference_mask,
                         assessment_pixel_mask=data.assessment_mask,
                         maximum_predictor_missing_fraction=calibration.maximum_predictor_missing_fraction,
@@ -427,7 +443,7 @@ def _write_calibrated_maps(
 
         predictions = outputs.enter_context(closing(_predict_windows(window_inputs(), prediction_workers)))
         for completed, (destination_window, prediction) in enumerate(predictions, start=1):
-            # Empty AOI windows keep the declared NoData values in all five rasters.
+            # Empty AOI windows keep the declared NoData values in all rasters.
             if prediction is not None:
                 scores = prediction.departure_percentile.copy()
                 defined = scores != FLOAT_NODATA
@@ -437,6 +453,7 @@ def _write_calibrated_maps(
                 departure.write(prediction.observed_minus_expected, window=destination_window)
                 standardized.write(prediction.standardized_deviation, window=destination_window)
                 status.write(prediction.inference_status, window=destination_window)
+                applicability.write(prediction.environmental_applicability, window=destination_window)
             if progress is not None:
                 progress(phase, completed, total)
     return result

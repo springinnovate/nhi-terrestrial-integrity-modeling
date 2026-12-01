@@ -522,9 +522,17 @@ class HabitatTrainingTest(unittest.TestCase):
             _, models, _ = load_response_models(run.output_directory)
             by_name = {model.response_name: model for model in models}
             ordered_models = tuple(by_name[name] for name in actual.responses)
-            expected_distribution = build_reference_departure_calibration(
+            cli_calibration = build_reference_departure_calibration(
                 run.output_directory, ordered_models, covariance_shrinkage=0.1,
-            ).distribution
+            )
+            expected_distribution = cli_calibration.distribution
+            self.assertEqual(cli_calibration.applicability.cutoff, actual.environmental_applicability.cutoff)
+            library_quarters = actual.environmental_applicability.validation["error_by_distance_quarter"]
+            cli_quarters = cli_calibration.applicability.validation["error_by_distance_quarter"]
+            for library, cli in zip(library_quarters, cli_quarters, strict=True):
+                self.assertEqual(library["reference_pixels"], cli["reference_pixels"])
+                for response, error in library["mean_absolute_error"].items():
+                    self.assertAlmostEqual(error, cli["mean_absolute_error"][response])
             for name, fitted in actual.responses.items():
                 band = by_name[name].response_band
                 for suffix, values in (
@@ -641,7 +649,8 @@ namespace["training"].fit_habitat_condition(
 for name in sys.modules:
     assert not (
         name.startswith("scripts.")
-        and name not in {{"scripts.habitat_training", "scripts.habitat_condition"}}
+        and name not in {{"scripts.habitat_training", "scripts.habitat_condition",
+                          "scripts.environmental_applicability"}}
     ), name
     assert name.split(".")[0] not in {{"matplotlib", "rasterio", "ee", "tomllib"}}, name
 '''
