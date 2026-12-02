@@ -103,6 +103,11 @@ class EarthEngineStackTest(unittest.TestCase):
                     self.assertEqual(interpolated, '"Image.resample"' in graph)
                     if interpolated:
                         self.assertIn(json.dumps(method), graph)
+                    # The Landsat mosaic reports a placeholder one-degree grid.
+                    self.assertEqual(
+                        interpolated and "landsat_ndvi" in band.source_dataset_keys,
+                        '"Projection.atScale"' in graph,
+                    )
 
 
 @unittest.skipUnless(

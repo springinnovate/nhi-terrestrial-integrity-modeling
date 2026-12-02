@@ -401,6 +401,10 @@ def build_earth_engine_stack(
         if source in summary_collections:
             first = summary_collections[source].first()
             native_grid = first.select(0).projection()
+            if dataset_ids[source] == "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_NDVI":
+                # This global composite reports a one-degree placeholder grid.
+                # Evaluate NDVI at its 30 m product resolution before interpolation.
+                native_grid = native_grid.atScale(30)
             # Empty SMAP years have no observation that defines a grid.
             return ee.Image(ee.Algorithms.If(
                 first, image.setDefaultProjection(native_grid).resample(method), image

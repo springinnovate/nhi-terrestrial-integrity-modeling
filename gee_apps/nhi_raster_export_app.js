@@ -280,6 +280,8 @@ function annualSummary(dataset, build) {
         var method = INTERPOLATION[dataset];
         if (method === "nearest") return summary;
         var nativeGrid = ee.Image(annualFirst(dataset, year)).select(0).projection();
+        // The global Landsat NDVI composite reports a one-degree placeholder grid.
+        if (dataset === "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_NDVI") nativeGrid = nativeGrid.atScale(30);
         return summary.setDefaultProjection(nativeGrid).resample(method);
     };
 }
