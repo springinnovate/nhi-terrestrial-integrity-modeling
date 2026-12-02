@@ -87,6 +87,23 @@ class EarthEngineStackTest(unittest.TestCase):
                         '"Image.setDefaultProjection"' in graph,
                     )
 
+    def test_interpolation_choices_apply_to_continuous_outputs(self) -> None:
+        default = load_analysis_configuration()
+        for method in ("nearest", "bilinear", "bicubic"):
+            stack = load_raster_stack_configuration(
+                default.path, interpolation=dict.fromkeys(default.interpolation, method)
+            )
+            for band in stack.bands:
+                with self.subTest(method=method, band=band.computation):
+                    graph = build_earth_engine_stack(replace(stack, bands=(band,))).serialize()
+                    interpolated = method != "nearest" and band.computation not in {
+                        "grassland_reference_sites", "landform_type",
+                        "growing_season_count", "burned_month_count",
+                    }
+                    self.assertEqual(interpolated, '"Image.resample"' in graph)
+                    if interpolated:
+                        self.assertIn(json.dumps(method), graph)
+
 
 @unittest.skipUnless(
     os.environ.get("HABITAT_EARTH_ENGINE_PROJECT")

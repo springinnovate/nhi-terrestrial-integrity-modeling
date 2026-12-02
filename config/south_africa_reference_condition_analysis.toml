@@ -251,6 +251,13 @@ modis_evapotranspiration = "MODIS/061/MOD16A2GF"
 srtm_landforms = "CSP/ERGo/1_0/Global/SRTM_landforms"
 alos_topographic_diversity = "CSP/ERGo/1_0/Global/ALOS_topoDiversity"
 
+# Optional overrides for continuous outputs. Keys use the dataset aliases above.
+# Choose "nearest", "bilinear" or "bicubic". The coarse climate, drought, soil
+# moisture and snow sources default to bilinear. Other sources default to nearest.
+# [interpolation]
+# era5_daily = "nearest"
+# landsat_ndvi = "bicubic"
+
 # The repeated [[bands]] tables below are the stack, not an independent catalog.
 # Change them to add, remove, reorder, relabel, or reclassify a data layer. Use
 # model.responses instead when the pixels should remain available but only a subset

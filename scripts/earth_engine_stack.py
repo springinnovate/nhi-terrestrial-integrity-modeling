@@ -207,7 +207,10 @@ def build_earth_engine_stack(
             image_day_constant.lte(senescence)
         )
         # Interpolate the weather field before applying the finer MODIS dates.
-        return image.resample("bilinear").updateMask(growing_season_mask)
+        weather_method = configuration.interpolation["era5_daily"]
+        if weather_method != "nearest":
+            image = image.resample(weather_method)
+        return image.updateMask(growing_season_mask)
 
     growing_season_daily = era5_daily.map(apply_growing_season_mask)
     rainfall_start_year = max(
@@ -244,9 +247,9 @@ def build_earth_engine_stack(
         .map(lambda image: image.gt(0).unmask(0))
         .sum()
     )
+    monthly_water = annual_collection(dataset_ids["jrc_monthly_water"], analysis_year)
     water_presence_variation = (
-        annual_collection(dataset_ids["jrc_monthly_water"], analysis_year)
-        .select("water")
+        monthly_water.select("water")
         .map(lambda image: image.eq(2).updateMask(image.neq(0)))
         .reduce(ee.Reducer.stdDev())
     )
@@ -262,12 +265,11 @@ def build_earth_engine_stack(
         .multiply(ee.Image.pixelArea().sqrt())
     )
     gldas_annual = annual_collection(dataset_ids["gldas"], analysis_year)
+    evapotranspiration_collection = annual_collection(
+        dataset_ids["modis_evapotranspiration"], analysis_year
+    )
     modis_evapotranspiration = (
-        annual_collection(
-            dataset_ids["modis_evapotranspiration"],
-            analysis_year,
-        )
-        .select("ET")
+        evapotranspiration_collection.select("ET")
         .map(lambda image: image.multiply(0.1))
         .sum()
     )
@@ -379,37 +381,44 @@ def build_earth_engine_stack(
     if any(band.computation == "landform_type" for band in configuration.bands):
         computed_images_by_name["landform_type"] = ee.Image(dataset_ids["srtm_landforms"]).select("constant")
 
-    # Temporal reductions need a native grid before Earth Engine can resample
-    # them. Compute extrema, rainfall CV and positive-snow means on that grid.
-    smap_annual = annual_collection(dataset_ids["smap"], analysis_year)
-    for collection, computations in (
-        (era5_daily, (
-            "maximum_annual_temperature", "minimum_annual_temperature",
-            "annual_precipitation", "interannual_rainfall_variability",
-        )),
-        (era5_monthly, ("mean_annual_temperature", "median_annual_temperature")),
-        (gridmet_drought, ("mean_drought", "drought_fifth_percentile")),
-        (gldas_annual, ("soil_moisture", "gldas_snow_depth")),
-        (smap_annual, ("smap_snow_depth",)),
-    ):
-        first_image = collection.first()
-        native_grid = first_image.select(0).projection()
-        for computation in computations:
-            summary = computed_images_by_name[computation]
-            # An empty source year has no native grid (e.g. missing SMAP).
-            computed_images_by_name[computation] = ee.Image(ee.Algorithms.If(
-                first_image, summary.setDefaultProjection(native_grid).resample("bilinear"),
-                summary,
+    # Reductions need a source grid. Single-image products already carry theirs,
+    # except stream distance which also depends on the requested pixel area.
+    summary_collections = {
+        "era5_daily": era5_daily,
+        "era5_monthly": era5_monthly,
+        "gridmet_drought": gridmet_drought,
+        "gldas": gldas_annual,
+        "smap": annual_collection(dataset_ids["smap"], analysis_year),
+        "landsat_ndvi": landsat_ndvi,
+        "modis_lai_fpar": lai_fpar_collection,
+        "modis_evapotranspiration": evapotranspiration_collection,
+        "jrc_monthly_water": monthly_water,
+    }
+    def interpolate_summary(image: ee.Image, source: str) -> ee.Image:
+        method = configuration.interpolation.get(source, "nearest")
+        if method == "nearest":
+            return image
+        if source in summary_collections:
+            first = summary_collections[source].first()
+            native_grid = first.select(0).projection()
+            # Empty SMAP years have no observation that defines a grid.
+            return ee.Image(ee.Algorithms.If(
+                first, image.setDefaultProjection(native_grid).resample(method), image
             ))
+        if source == "merit_hydro":
+            image = image.setDefaultProjection(streams.projection())
+        return image.toFloat().resample(method)
 
-    configured_band_images = [
-        ee.Image(computed_images_by_name[band_definition.computation]).rename(
-            band_name
-        )
-        for band_definition, band_name in zip(
-            configuration.bands,
-            configuration.band_names(),
-            strict=True,
-        )
-    ]
+    configured_band_images = []
+    for band, name in zip(configuration.bands, configuration.band_names(), strict=True):
+        image = computed_images_by_name[band.computation]
+        # Mixed-source growing-season bands already interpolate the daily climate.
+        # Counts, class labels and the reference mask must retain discrete values.
+        if (
+            band.data_type == "continuous"
+            and len(band.source_dataset_keys) == 1
+            and band.computation not in ("growing_season_count", "burned_month_count")
+        ):
+            image = interpolate_summary(image, band.source_dataset_keys[0])
+        configured_band_images.append(image.rename(name))
     return ee.Image.cat(*configured_band_images).toFloat()
