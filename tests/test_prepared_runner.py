@@ -271,6 +271,36 @@ class PreparedRunnerTests(unittest.TestCase):
                     [("Predicting raster windows", count, 10) for count in range(11)],
                 )
 
+    def test_alternative_families_scale_raster_errors_by_held_out_reference_rmse(self) -> None:
+        """Check estimator selection and pixel departures against the held-out errors."""
+        for family, estimator in (
+            ("lasso", "Lasso"), ("random_forest", "RandomForestRegressor"),
+            ("xgboost", "XGBRegressor"),
+        ):
+            with self.subTest(family=family):
+                self.configuration = replace(self.configuration, family=family)
+                run = self.run_model(family)
+                table = run.fitted.prepared_data.table
+                with (
+                    rasterio.open(run.observed_minus_expected) as raw,
+                    rasterio.open(run.standardized_deviation) as standardized,
+                    rasterio.open(run.reference_similarity) as similarity,
+                ):
+                    scores = similarity.read(1, masked=True).compressed()
+                    self.assertGreater(scores.size, 0)
+                    self.assertTrue(np.all((scores >= 0) & (scores <= 1)))
+                    for band, (name, response) in enumerate(run.fitted.responses.items(), 1):
+                        self.assertEqual(type(response.model["regressor"]).__name__, estimator)
+                        errors = table[name] - response.out_of_fold_expected
+                        reference = table["reference_site"].eq(1) & np.isfinite(errors)
+                        rmse = np.sqrt(np.average(
+                            errors[reference] ** 2, weights=table.loc[reference, "area_weight_m2"],
+                        ))
+                        np.testing.assert_allclose(
+                            standardized.read(band, masked=True).compressed(),
+                            raw.read(band, masked=True).compressed() / rmse, rtol=1e-6,
+                        )
+
     def test_reads_only_the_bands_and_masks_each_stage_uses(self) -> None:
         """Keep pixels made eligible by screened responses and trace actual band reads."""
         from rasterio.vrt import WarpedVRT

@@ -44,7 +44,7 @@ the Sabah boundary. The map and close-ups use the CARTO basemap with
 ### How the model measures similarity
 
 We fit a separate model for each ecological response using data from the
-reference sites. Each model is additive, with a cubic spline for each
+reference sites. The default ridge model is additive, with a cubic spline for each
 continuous predictor. When landform is included, the spline functions are
 shared across classes and each class has its own offset.
 
@@ -60,8 +60,9 @@ landform class. The feature vector $\boldsymbol{\phi}_j$ contains the
 spline basis terms and any selected landform indicators, with fitted coefficients
 $\hat{\boldsymbol{\beta}}_j$ and intercept $\hat{b}_j$.
 
-Models are fitted by minimizing the area-weighted sum of squared residuals
-with a ridge penalty on the coefficients:
+To fit the ridge model, we choose the intercept and coefficients that minimize the
+area-weighted sum of squared prediction errors at the reference pixels plus
+a ridge penalty on the coefficients.
 
 ```math
 (\hat b_j,\hat{\boldsymbol{\beta}}_j)
@@ -618,7 +619,7 @@ are installed. The portable Rasterio fallback reports bytes written instead. Use
 
 ### Fit ecological-response reference conditions
 
-Fit separate additive models for bands assigned the TOML `response` role. The workflow
+Fit separate models for bands assigned the TOML `response` role. The workflow
 trains only on supplied reference rows. Each model estimates the response expected at
 a reference site using bands assigned the `predictor` role. HMI and HII are not fitted
 predictors.
@@ -639,9 +640,22 @@ spatial-fold support are listed with a reason and skipped. Set `model.responses`
 response-band aliases such as `["d02", "d03", "d11"]` to fit a smaller candidate
 set; an empty list selects every configured response.
 
-Each response uses additive ridge regression. Continuous predictors enter as
-cubic splines. When landform is included, each class has its own offset. For the
-South Africa example, each group of 4 × 4 sampling blocks (25 km each) forms a
+Set `family` in the existing `[model]` section of the analysis TOML, or pass
+`family` to `IntegrityConfiguration` in Python. One family fits all selected responses.
+
+| `family` | Expected-response model |
+| --- | --- |
+| `ridge` (default) | Additive cubic splines and an optional landform offset, with an L2 penalty set by `ridge_alpha`. |
+| `lasso` | The same spline and landform terms, with an L1 penalty set by `lasso_alpha` (default 0.001). The strength of this penalty depends on the response units. |
+| `random_forest` | A random forest of 100 trees using continuous predictors directly and indicators for any selected landform classes. |
+| `xgboost` | 100 rounds of gradient-boosted trees using the same inputs as the random forest. For a library install, use `python -m pip install ".[xgboost]"`. The CLI requirements include XGBoost. |
+
+Each family uses spatially held-out reference samples and represented-area weights.
+Each fit computes its own held-out reference RMSE and residual covariance for scoring.
+To compare families, reuse the same sample Parquet and give each fit and inference
+command a separate `--output-directory`.
+
+For the South Africa example, each group of 4 × 4 sampling blocks (25 km each) forms a
 100 km validation block. Blocks are assigned to five folds. Each model trains
 on reference samples in four folds and predicts the usable pixels in the fifth.
 

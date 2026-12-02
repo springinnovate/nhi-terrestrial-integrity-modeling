@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import islice
 from multiprocessing.synchronize import Barrier as ProcessBarrier
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import BrokenBarrierError
 
@@ -724,9 +724,14 @@ def load_response_models(
 
     metadata_path = model_run_directory / "run_metadata.json"
     run_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    model_paths = sorted(
-        (model_run_directory / "models").glob("*_reference_condition_gam.joblib")
-    )
+    model_directory = model_run_directory / "models"
+    recorded_paths = run_metadata.get("artifacts", {}).get("models")
+    if recorded_paths is None:
+        model_paths = sorted(model_directory.glob("*_reference_condition_gam.joblib"))
+    else:
+        # Runs may be moved between operating systems. Use only the recorded
+        # filenames, so older fits in the same directory cannot enter calibration.
+        model_paths = [model_directory / PureWindowsPath(path).name for path in recorded_paths]
     if not model_paths:
         raise ValueError(
             f"No reference-condition models found under {model_run_directory}."

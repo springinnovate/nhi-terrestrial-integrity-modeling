@@ -1,4 +1,4 @@
-"""Fit spatially validated reference-condition GAMs for ecological responses."""
+"""Fit spatially validated reference-condition models for ecological responses."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from .reference_condition_utils import (
 
 @dataclass(frozen=True)
 class IntegrityRunSummary:
-    """Principal artifacts and counts from an ecological-response GAM run."""
+    """Principal artifacts and counts from an ecological-response model run."""
 
     output_directory: Path
     predictions_path: Path
@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Fit one spatially validated additive reference-condition model per "
+            "Fit one spatially validated reference-condition model per "
             "ecological response in an ecoregion sample."
         )
     )
@@ -200,6 +200,7 @@ def build_response_model_artifact(
         fitted_model["categorical_predictor_name"],
     )
     response_definition = analysis_configuration.band_for_column(response_name)
+    family = fitted_model.get("family", "ridge")
     predictor_display_names = {
         predictor_name: analysis_configuration.band_for_column(
             predictor_name
@@ -207,8 +208,13 @@ def build_response_model_artifact(
         for predictor_name in predictor_names
     }
     return {
-        "artifact_type": "grassland_reference_condition_additive_model",
+        "artifact_type": (
+            "grassland_reference_condition_additive_model"
+            if family in ("ridge", "lasso")
+            else "grassland_reference_condition_tree_model"
+        ),
         "format_version": 1,
+        "family": family,
         "response": response_name,
         "response_band": response_definition.identifier,
         "display_name": response_definition.display_name,
@@ -845,7 +851,7 @@ def create_partial_response_figure(
     for axis in axes.flat[len(predictor_names) :]:
         axis.set_visible(False)
     figure.suptitle(
-        f"Final additive model partial responses: {fitted_model['display_name']}\n"
+        f"{fitted_model['display_name']} partial responses ({fitted_model.get('family', 'ridge')})\n"
         f"{ecoregion_name}",
         fontsize=17,
         weight="bold",
@@ -882,6 +888,7 @@ def write_model_selection_report(
     retained_predictor_count: int,
     excluded_predictor_count: int,
     diagnostic_figure_names: Sequence[str],
+    family: str = "ridge",
 ) -> None:
     """Write a standalone Markdown guide to response-model diagnostics.
 
@@ -898,6 +905,7 @@ def write_model_selection_report(
             excluded for insufficient coverage.
         diagnostic_figure_names (Sequence[str]): Ecoregion-specific filenames
             for the top-level diagnostic figures.
+        family: Regression family used for every fitted response.
 
     Returns:
         None: The completed Markdown report is written to ``output_path``.
@@ -905,12 +913,12 @@ def write_model_selection_report(
 
     metrics_by_band = response_metrics.set_index("response_band")
     lines = [
-        f"# Ecological-response GAM report: {ecoregion_name}",
+        f"# Ecological-response model report for {ecoregion_name} ({family})",
         "",
         "## What these models estimate",
         "",
         (
-            "Each fitted GAM learns the expected ecological response at supplied "
+            "Each fitted model learns the expected ecological response at supplied "
             "reference sites from the configured environmental predictors. The models "
             "are trained only on reference rows. Out-of-fold expectations are then "
             "generated for every assessment row whose environmental predictors are "
@@ -969,7 +977,7 @@ def write_model_selection_report(
             "",
             (
                 "- Held-out R2 asks how much spatially held-out reference variation "
-                "the environmental GAM explains. Zero means it does no better than "
+                "the environmental model explains. Zero means it does no better than "
                 "the held-out reference mean; negative values are worse than that "
                 "baseline."
             ),
@@ -989,9 +997,8 @@ def write_model_selection_report(
                 "independent full weight without justification."
             ),
             (
-                "- Partial-response figures show the fitted additive relationships, "
-                "with one environmental predictor varied at a time. They are model "
-                "diagnostics, not causal effects."
+                "- Partial-response figures show how the prediction changes as one "
+                "predictor varies and all others stay at their fitted baseline values."
             ),
             "",
             "## Important scope limit",
@@ -1007,7 +1014,7 @@ def write_model_selection_report(
             (
                 "HMI and HII are not model predictors in this workflow. They may have "
                 "contributed to how the supplied reference sites were defined, but the "
-                "response GAMs themselves use only predictors assigned that role in "
+                "response models themselves use only predictors assigned that role in "
                 "the raster-stack TOML configuration."
             ),
             "",
@@ -1033,7 +1040,7 @@ def run_integrity_parameter_gams(
     show_progress: bool = True,
     create_partial_figures: bool = True,
 ) -> IntegrityRunSummary:
-    """Fit, spatially validate, report, and serialize response GAMs.
+    """Fit, spatially validate, report, and serialize response models.
 
     Args:
         sample_path (pathlib.Path): Spatial sample Parquet produced by the
@@ -1041,7 +1048,7 @@ def run_integrity_parameter_gams(
         output_directory (pathlib.Path): Directory for predictions, metrics,
             models, reports, and figures.
         configuration (habitat_training.IntegrityConfiguration): Predictor screening, spatial
-            validation, response screening, spline, and ridge settings.
+            validation, response screening, and regression settings.
         analysis_configuration (AnalysisConfiguration): Configured response and
             predictor roles and display metadata.
         requested_responses (Sequence[str] | None): Optional dNN aliases or
@@ -1064,7 +1071,7 @@ def run_integrity_parameter_gams(
     resolved_sample_path = sample_path.expanduser().resolve()
     resolved_output_directory = output_directory.expanduser().resolve()
     resolved_ecoregion_name = analysis_configuration.display_name
-    print("Grassland ecological-response GAM validation")
+    print(f"Grassland ecological-response model validation ({configuration.family})")
     print(f"Input sample: {resolved_sample_path}")
     print(f"Output directory: {resolved_output_directory}")
     print(f"Ecoregion: {resolved_ecoregion_name}")
@@ -1219,7 +1226,8 @@ def run_integrity_parameter_gams(
             "(observed - expected reference response) divided by the area-weighted "
             "RMSE of out-of-fold reference residuals"
         )
-        model_path = model_directory / f"{response_band}_reference_condition_gam.joblib"
+        model_suffix = "gam" if configuration.family == "ridge" else configuration.family
+        model_path = model_directory / f"{response_band}_reference_condition_{model_suffix}.joblib"
         joblib.dump(final_model, model_path, compress=3)
         model_paths.append(model_path)
         final_models[response_band] = final_model
@@ -1335,6 +1343,7 @@ def run_integrity_parameter_gams(
         len(prepared_reference_data.retained_predictor_names),
         len(prepared_reference_data.excluded_predictor_names),
         tuple(path.name for path in base_figure_paths),
+        family=configuration.family,
     )
     run_metadata = {
         "input_sample": str(resolved_sample_path),
@@ -1353,13 +1362,16 @@ def run_integrity_parameter_gams(
             "bands": [asdict(band) for band in analysis_configuration.bands],
         },
         "model": {
-            "family": "one regularized additive ridge regression per response",
+            "family": (
+                f"one regularized additive {configuration.family} regression per response"
+                if configuration.uses_splines else f"one {configuration.family} regressor per response"
+            ),
             "training_population": "usable supplied reference-site rows only",
-            "continuous_terms": "independent cubic spline bases",
+            "continuous_terms": "independent cubic spline bases" if configuration.uses_splines else "raw values",
             "categorical_terms": (
                 "one-hot indicators" if prepared_reference_data.categorical_predictor_name else None
             ),
-            "interactions": False,
+            "interactions": not configuration.uses_splines,
             "predictor_bands": "bands assigned the predictor role in TOML",
             "human_impact_predictors": False,
             "output_interpretation": (
@@ -1445,7 +1457,7 @@ def run_integrity_parameter_gams(
 
 
 def main() -> None:
-    """Run the command-line ecological-response GAM workflow."""
+    """Run the command-line ecological-response fitting workflow."""
 
     args = parse_args()
     analysis_configuration = load_analysis_configuration(
@@ -1470,6 +1482,8 @@ def main() -> None:
             analysis_configuration.model.minimum_response_coverage
         ),
         ridge_alpha=analysis_configuration.model.ridge_alpha,
+        family=analysis_configuration.model.family,
+        lasso_alpha=analysis_configuration.model.lasso_alpha,
     )
     output_directory = args.output_directory or (
         Path("outputs") / "integrity_parameters" / args.sample_parquet.stem

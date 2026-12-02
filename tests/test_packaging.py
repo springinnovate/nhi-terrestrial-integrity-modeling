@@ -22,7 +22,7 @@ class PackagingTests(unittest.TestCase):
         repository = Path(__file__).resolve().parents[1]
         package = "nhi_terrestrial_integrity_modeling"
         modules = {
-            "analysis_config", "earth_engine_stack", "environmental_applicability",
+            "analysis_config", "earth_engine_stack", "environmental_applicability", "estimator_settings",
             "habitat_condition", "habitat_training", "prepared_rasters",
             "prepared_runner", "prepared_sampling", "spatial_sampling",
         }
@@ -93,7 +93,11 @@ class PackagingTests(unittest.TestCase):
                     self.assertEqual(
                         {re.split(r"[<>=!~; ]", requirement)[0]
                          for requirement in metadata.get_all("Requires-Dist", [])},
-                        {"numpy", "pandas", "pyproj", "rasterio", "scikit-learn", "shapely", "earthengine-api"},
+                        {"numpy", "pandas", "pyproj", "rasterio", "scikit-learn", "shapely", "earthengine-api", "xgboost"},
+                    )
+                    self.assertIn(
+                        'xgboost>=2.1.4; extra == "xgboost"',
+                        metadata.get_all("Requires-Dist", []),
                     )
                     self.assertIn(
                         'earthengine-api<2,>=1.7; extra == "earth-engine"',

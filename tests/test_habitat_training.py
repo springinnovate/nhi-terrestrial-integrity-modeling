@@ -471,7 +471,12 @@ class HabitatTrainingTest(unittest.TestCase):
         self.assertEqual(metrics["validation_reference_rows"].tolist(), [8, 8])
 
     def test_matches_cli_models_diagnostics_and_reference_calibration(self) -> None:
-        """Fit the same table through the callable and the existing CLI workflow."""
+        """Round-trip each family and its own calibration through the CLI artifacts."""
+        for family in ("ridge", "lasso", "random_forest", "xgboost"):
+            with self.subTest(family=family):
+                self.check_cli_model_family(family)
+
+    def check_cli_model_family(self, family: str) -> None:
         from scripts import fit_grassland_integrity_parameters as cli
         from scripts.analysis_config import load_analysis_configuration
         from scripts.apply_reference_condition_models import (
@@ -480,6 +485,7 @@ class HabitatTrainingTest(unittest.TestCase):
         from scripts.habitat_condition import predict_expected_response
 
         sample, configuration = _fitting_sample()
+        configuration = replace(configuration, family=family)
         sample = sample.rename(columns={
             "elevation_m": "y2018_d20_predictor", "wetness": "y2018_d24_predictor",
             "land_cover": "y2018_d35_predictor", "canopy_fraction": "y2018_d02_response",
@@ -519,7 +525,10 @@ class HabitatTrainingTest(unittest.TestCase):
             )
             metrics = pd.read_csv(run.response_metrics_path).set_index("response")
             folds = pd.read_csv(run.fold_metrics_path)
-            _, models, _ = load_response_models(run.output_directory)
+            # A previous run's unused model in this directory must be ignored.
+            (run.output_directory / "models" / "unused_reference_condition_gam.joblib").touch()
+            metadata, models, _ = load_response_models(run.output_directory)
+            self.assertEqual(metadata["configuration"]["family"], family)
             by_name = {model.response_name: model for model in models}
             ordered_models = tuple(by_name[name] for name in actual.responses)
             cli_calibration = build_reference_departure_calibration(
@@ -535,6 +544,7 @@ class HabitatTrainingTest(unittest.TestCase):
                     self.assertAlmostEqual(error, cli["mean_absolute_error"][response])
             for name, fitted in actual.responses.items():
                 band = by_name[name].response_band
+                self.assertEqual(by_name[name].bundle["family"], family)
                 for suffix, values in (
                     ("expected_reference_oof", fitted.out_of_fold_expected),
                     ("observed_minus_expected_oof", fitted.observed_minus_expected),
@@ -650,7 +660,7 @@ for name in sys.modules:
     assert not (
         name.startswith("scripts.")
         and name not in {{"scripts.habitat_training", "scripts.habitat_condition",
-                          "scripts.environmental_applicability"}}
+                          "scripts.environmental_applicability", "scripts.estimator_settings"}}
     ), name
     assert name.split(".")[0] not in {{"matplotlib", "rasterio", "ee", "tomllib"}}, name
 '''

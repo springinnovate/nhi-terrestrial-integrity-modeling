@@ -6,15 +6,20 @@ from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 import pickle
-from typing import TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.linear_model import Ridge
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Lasso, Ridge
 from sklearn.preprocessing import OneHotEncoder, SplineTransformer
 
 from .environmental_applicability import EnvironmentalApplicability, applicability_window
+from .estimator_settings import EstimatorSettings
+
+if TYPE_CHECKING:
+    from xgboost import XGBRegressor
 
 
 FLOAT_NODATA = -9999.0
@@ -38,18 +43,20 @@ class FittedResponseModel(TypedDict):
     """Predictor definitions and fitted estimators needed to predict one response.
 
     Attributes:
-        continuous_predictor_names: Ordered columns represented by cubic splines.
-        categorical_predictor_name: Column represented by one-hot categories, or None for continuous predictors alone.
+        family: Configured regression family. Older ridge bundles omit this key.
+        continuous_predictor_names: Ordered continuous predictor columns.
+        categorical_predictor_name: Optional column represented by one-hot categories.
         imputation_values: Training-derived replacements for missing predictors.
-        preprocessor: Fitted spline and categorical transformations.
-        regressor: Fitted area-weighted ridge regression.
+        preprocessor: Fitted continuous and categorical transformations.
+        regressor: Fitted area-weighted response regressor.
     """
 
     continuous_predictor_names: tuple[str, ...]
     categorical_predictor_name: str | None
     imputation_values: dict[str, float]
     preprocessor: ColumnTransformer
-    regressor: Ridge
+    regressor: Ridge | Lasso | RandomForestRegressor | XGBRegressor
+    family: NotRequired[str]
 
 
 def ordered_predictor_names(
@@ -78,20 +85,22 @@ def fit_response_model(
     *,
     spline_knot_count: int,
     ridge_alpha: float,
+    estimator_settings: EstimatorSettings = EstimatorSettings(),
 ) -> FittedResponseModel:
-    """Fit one reference response from spline terms and optional category indicators.
+    """Fit an area-weighted regression for one response.
 
     Args:
         training_table: Selected reference rows containing predictor columns,
             a finite response, and positive represented areas in ``area_weight_m2``.
         response_name: Column to predict from the environmental predictors.
-        continuous_predictor_names: Columns represented by independent cubic
-            splines, using quantile knots and linear extrapolation.
-        categorical_predictor_name: Column represented by one-hot categories, or None for continuous predictors alone.
+        continuous_predictor_names: Columns used as raw values by trees and
+            as independent cubic splines by ridge and lasso.
+        categorical_predictor_name: Optional column represented by one-hot categories.
         imputation_values: Training-derived replacement for each predictor.
         spline_knot_count: Number of knots for each continuous predictor.
         ridge_alpha: L2 regularization strength. Area weights are normalized
             to a mean of one before fitting.
+        estimator_settings: Regression family and lasso penalty.
 
     Returns:
         Predictor definitions and fitted estimators for ``predict_expected_response``.
@@ -110,6 +119,7 @@ def fit_response_model(
             validation_table=None,
             spline_knot_count=spline_knot_count,
             ridge_alpha=ridge_alpha,
+            estimator_settings=estimator_settings,
         )
     )
     return model
@@ -125,6 +135,7 @@ def fit_responses_on_shared_rows(
     validation_table: pd.DataFrame | None,
     spline_knot_count: int,
     ridge_alpha: float,
+    estimator_settings: EstimatorSettings = EstimatorSettings(),
 ) -> Iterator[tuple[str, FittedResponseModel, np.ndarray | None]]:
     """Fit independent weighted regressions sharing one training and validation design.
 
@@ -132,13 +143,14 @@ def fit_responses_on_shared_rows(
         training_table: Identical ordered reference rows, including positive
             area weights and finite observations for every named response.
         response_names: Responses to solve, in caller order.
-        continuous_predictor_names: Ordered columns represented by cubic splines.
+        continuous_predictor_names: Ordered continuous predictor columns.
         categorical_predictor_name: Optional predictor represented by category indicators.
         imputation_values: Predictor replacements learned only on these training rows.
         validation_table: Identical ordered held-out predictor rows, or None for
             final models that will predict other data later.
         spline_knot_count: Number of knots per continuous predictor.
         ridge_alpha: Regularization of each separate Ridge solver.
+        estimator_settings: Regression family and lasso penalty.
 
     Yields:
         A response name, its fitted model and optional held-out predictions.
@@ -151,19 +163,23 @@ def fit_responses_on_shared_rows(
     imputed_predictors = training_table.loc[:, predictor_names].fillna(
         imputation_values
     )
+    if estimator_settings.uses_splines:
+        continuous_transform = (
+            "continuous_splines",
+            SplineTransformer(
+                n_knots=spline_knot_count,
+                degree=3,
+                knots="quantile",
+                extrapolation="linear",
+                include_bias=False,
+            ),
+            list(continuous_predictor_names),
+        )
+    else:
+        continuous_transform = ("continuous", "passthrough", list(continuous_predictor_names))
     preprocessor = ColumnTransformer(
         transformers=[
-            (
-                "continuous_splines",
-                SplineTransformer(
-                    n_knots=spline_knot_count,
-                    degree=3,
-                    knots="quantile",
-                    extrapolation="linear",
-                    include_bias=False,
-                ),
-                list(continuous_predictor_names),
-            ),
+            continuous_transform,
             (
                 "landform_categories",
                 OneHotEncoder(
@@ -181,7 +197,7 @@ def fit_responses_on_shared_rows(
     fitting_weights = represented_areas * len(training_table) / represented_areas.sum()
     validation_design = None
     for index, response_name in enumerate(response_names):
-        regressor = Ridge(alpha=ridge_alpha)
+        regressor = _make_regressor(estimator_settings, ridge_alpha)
         regressor.fit(
             design_matrix,
             training_table[response_name].to_numpy(dtype=np.float64),
@@ -191,6 +207,7 @@ def fit_responses_on_shared_rows(
             # A singleton needs no training matrix while scoring held-out rows.
             del design_matrix
         model: FittedResponseModel = {
+            "family": estimator_settings.family,
             "continuous_predictor_names": continuous_predictor_names,
             "categorical_predictor_name": categorical_predictor_name,
             "imputation_values": imputation_values.copy(),
@@ -207,6 +224,32 @@ def fit_responses_on_shared_rows(
                 validation_design = _transform_predictors(model, validation_table)
             expected = np.asarray(regressor.predict(validation_design))
         yield response_name, model, expected
+
+
+def _make_regressor(
+    settings: EstimatorSettings, ridge_alpha: float,
+) -> Ridge | Lasso | RandomForestRegressor | XGBRegressor:
+    """Build an independent estimator for a response and training fold."""
+    if settings.family == "ridge":
+        return Ridge(alpha=ridge_alpha)
+    if settings.family == "lasso":
+        return Lasso(alpha=settings.lasso_alpha, max_iter=10_000)
+    if settings.family == "random_forest":
+        return RandomForestRegressor(n_estimators=100, random_state=0, n_jobs=1)
+
+    try:
+        from xgboost import XGBRegressor
+    except ModuleNotFoundError as error:
+        if error.name != "xgboost":
+            raise
+        raise ModuleNotFoundError(
+            "The xgboost model family requires XGBoost. Install the project's "
+            "xgboost extra or its CLI requirements."
+        ) from error
+    return XGBRegressor(
+        objective="reg:squarederror", tree_method="hist", n_estimators=100,
+        random_state=0, n_jobs=1,
+    )
 
 
 def predict_expected_response(
@@ -236,7 +279,7 @@ def _transform_predictors(
 
     Args:
         fitted_model: Source of the ordered columns, replacements for missing
-            predictors, and fitted spline and category transformations.
+            predictors, and fitted continuous and category transformations.
         predictor_table: Predictor values for the rows to score.
 
     Returns:

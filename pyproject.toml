@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 earth-engine = ["earthengine-api>=1.7,<2"]
+xgboost = ["xgboost>=2.1.4"]
 
 [project.urls]
 Repository = "https://github.com/springinnovate/nhi-terrestrial-integrity-modeling"
@@ -32,6 +33,7 @@ py-modules = [
     "nhi_terrestrial_integrity_modeling.analysis_config",
     "nhi_terrestrial_integrity_modeling.earth_engine_stack",
     "nhi_terrestrial_integrity_modeling.environmental_applicability",
+    "nhi_terrestrial_integrity_modeling.estimator_settings",
     "nhi_terrestrial_integrity_modeling.habitat_condition",
     "nhi_terrestrial_integrity_modeling.habitat_training",
     "nhi_terrestrial_integrity_modeling.prepared_rasters",

@@ -717,6 +717,10 @@ random_seed = 42
 #
 # Coverage and missingness values are proportions strictly between 0 and 1.
 [model]
+# Choose ridge (default), lasso, random_forest, or xgboost for all responses.
+# family = "ridge"
+# Lasso uses this positive L1 penalty on spline and landform coefficients.
+# lasso_alpha = 0.001
 fold_count = 5
 validation_block_size_meters = 100000
 minimum_predictor_coverage = 0.80
