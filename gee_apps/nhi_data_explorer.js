@@ -21,6 +21,32 @@ var SMAP_DATASET = "NASA/SMAP/SPL4SMGP/008";
 var MODIS_ET_DATASET = "MODIS/061/MOD16A2GF";
 var SRTM_LANDFORMS_DATASET = "CSP/ERGo/1_0/Global/SRTM_landforms";
 var ALOS_TOPO_DIVERSITY_DATASET = "CSP/ERGo/1_0/Global/ALOS_topoDiversity";
+
+// Set each continuous dataset to nearest, bilinear or bicubic before running.
+var INTERPOLATION = {};
+INTERPOLATION[ERA5_DAILY_DATASET] = "bilinear";
+INTERPOLATION[ERA5_MONTHLY_DATASET] = "bilinear";
+INTERPOLATION[GRIDMET_DROUGHT_DATASET] = "bilinear";
+INTERPOLATION[GLDAS_DATASET] = "bilinear";
+INTERPOLATION[SMAP_DATASET] = "bilinear";
+INTERPOLATION[LANDSAT_NDVI_DATASET] = "nearest";
+INTERPOLATION[MODIS_PHENOLOGY_DATASET] = "nearest";
+INTERPOLATION[SHORT_VEG_HEIGHT_DATASET] = "nearest";
+INTERPOLATION[MODIS_VEGETATION_COVER_DATASET] = "nearest";
+INTERPOLATION[MODIS_LAI_FPAR_DATASET] = "nearest";
+INTERPOLATION[MODIS_PRODUCTIVITY_DATASET] = "nearest";
+INTERPOLATION[JRC_MONTHLY_WATER_DATASET] = "nearest";
+INTERPOLATION[MERIT_HYDRO_DATASET] = "nearest";
+INTERPOLATION[ISRIC_SOC_DATASET] = "nearest";
+INTERPOLATION[ALOS_TOPO_DIVERSITY_DATASET] = "nearest";
+INTERPOLATION[MODIS_ET_DATASET] = "nearest";
+
+Object.keys(INTERPOLATION).forEach(function (dataset) {
+    if (["nearest", "bilinear", "bicubic"].indexOf(INTERPOLATION[dataset]) === -1) {
+        throw new Error("Unknown interpolation method for " + dataset);
+    }
+});
+
 var ERA5_START_YEAR = 1979;
 var INTERANNUAL_RAINFALL_WINDOW_YEARS = 10;
 var STREAM_UPSTREAM_AREA_THRESHOLD_KM2 = 25;
@@ -203,11 +229,11 @@ function scaledAnnualCollection(dataset, year, bandName, scale) {
 }
 
 function annualScaledSummary(dataset, bandName, scale, reducer) {
-    return function (year) {
+    return annualSummary(dataset, function (year) {
         return scaledAnnualCollection(dataset, year, bandName, scale).reduce(
             reducer
         );
-    };
+    });
 }
 
 function annualScaledFirst(dataset, bandName, scale) {
@@ -225,6 +251,31 @@ function toCelsius(image) {
 
 function toMillimeters(image) {
     return image.multiply(1000);
+}
+
+// Evaluate a summary on its native grid before requesting interpolated output.
+function annualSummary(dataset, build) {
+    return function (year) {
+        var summary = build(year);
+        var method = INTERPOLATION[dataset];
+        if (method === "nearest") return summary;
+        var nativeGrid = ee.Image(annualFirst(dataset, year)).select(0).projection();
+        // The global Landsat NDVI composite reports a one-degree placeholder grid.
+        if (dataset === "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_NDVI") nativeGrid = nativeGrid.atScale(30);
+        return summary.setDefaultProjection(nativeGrid).resample(method);
+    };
+}
+
+function imageSummary(dataset, build) {
+    return function (year) {
+        var summary = build(year);
+        var method = INTERPOLATION[dataset];
+        if (method === "nearest") return summary;
+        if (dataset === MERIT_HYDRO_DATASET) {
+            summary = summary.setDefaultProjection(ee.Image(dataset).select("upa").projection());
+        }
+        return summary.toFloat().resample(method);
+    };
 }
 
 function era5DailyForYear(year) {
@@ -279,6 +330,8 @@ function growingSeasonDailyForYear(year) {
             .gte(greenup)
             .and(ee.Image.constant(imageDay).lte(senescence));
 
+        var method = INTERPOLATION[ERA5_DAILY_DATASET];
+        if (method !== "nearest") image = image.resample(method);
         return image.updateMask(growingSeasonMask);
     });
 }
@@ -379,14 +432,14 @@ function modisAnnualEvapotranspiration(year) {
 }
 
 function positiveSnowDepthMean(dataset, bandName) {
-    return function (year) {
+    return annualSummary(dataset, function (year) {
         return annualCollection(dataset, year)
             .select(bandName)
             .map(function (image) {
                 return image.updateMask(image.gt(0));
             })
             .mean();
-    };
+    });
 }
 
 function makeLayerDefinition(name, build, defaultRange, yearPrompt) {
@@ -409,61 +462,61 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "NDVI 95th percentile across the year",
-        landsatNdviPercentile(95),
+        annualSummary(LANDSAT_NDVI_DATASET, landsatNdviPercentile(95)),
         { min: 0, max: 1 },
         YEAR_PROMPT_LANDSAT
     ),
     makeLayerDefinition(
         "NDVI 50th percentile across the year",
-        landsatNdviPercentile(50),
+        annualSummary(LANDSAT_NDVI_DATASET, landsatNdviPercentile(50)),
         { min: 0, max: 1 },
         YEAR_PROMPT_LANDSAT
     ),
     makeLayerDefinition(
         "Length of growing season 1",
-        modisGrowingSeasonLength(1),
+        imageSummary(MODIS_PHENOLOGY_DATASET, modisGrowingSeasonLength(1)),
         { min: 0, max: 250 },
         YEAR_PROMPT_MODIS_PHENOLOGY
     ),
     makeLayerDefinition(
         "Length of growing season 2",
-        modisGrowingSeasonLength(2),
+        imageSummary(MODIS_PHENOLOGY_DATASET, modisGrowingSeasonLength(2)),
         { min: 0, max: 250 },
         YEAR_PROMPT_MODIS_PHENOLOGY
     ),
     makeLayerDefinition(
         "Timing of green up 1",
-        modisGreenupTiming(1),
+        imageSummary(MODIS_PHENOLOGY_DATASET, modisGreenupTiming(1)),
         { min: 1, max: 365 },
         YEAR_PROMPT_MODIS_PHENOLOGY
     ),
     makeLayerDefinition(
         "Timing of green up 2",
-        modisGreenupTiming(2),
+        imageSummary(MODIS_PHENOLOGY_DATASET, modisGreenupTiming(2)),
         { min: 1, max: 365 },
         YEAR_PROMPT_MODIS_PHENOLOGY
     ),
     makeLayerDefinition(
         "Short vegetation height",
-        shortVegetationHeight,
+        imageSummary(SHORT_VEG_HEIGHT_DATASET, shortVegetationHeight),
         { min: 0, max: 3 },
         YEAR_PROMPT_SHORT_VEG_HEIGHT
     ),
     makeLayerDefinition(
         "Percent tree cover",
-        modisVegetationCover("Percent_Tree_Cover"),
+        imageSummary(MODIS_VEGETATION_COVER_DATASET, modisVegetationCover("Percent_Tree_Cover")),
         { min: 0, max: 100 },
         YEAR_PROMPT_MODIS_COVER
     ),
     makeLayerDefinition(
         "Percent veg, but not tree cover",
-        modisVegetationCover("Percent_NonTree_Vegetation"),
+        imageSummary(MODIS_VEGETATION_COVER_DATASET, modisVegetationCover("Percent_NonTree_Vegetation")),
         { min: 0, max: 100 },
         YEAR_PROMPT_MODIS_COVER
     ),
     makeLayerDefinition(
         "Percent bare",
-        modisVegetationCover("Percent_NonVegetated"),
+        imageSummary(MODIS_VEGETATION_COVER_DATASET, modisVegetationCover("Percent_NonVegetated")),
         { min: 0, max: 100 },
         YEAR_PROMPT_MODIS_COVER
     ),
@@ -530,43 +583,43 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "NPP",
-        annualScaledFirst(MODIS_PRODUCTIVITY_DATASET, "Npp", 0.0001),
+        imageSummary(MODIS_PRODUCTIVITY_DATASET, annualScaledFirst(MODIS_PRODUCTIVITY_DATASET, "Npp", 0.0001)),
         { min: 0, max: 2 },
         YEAR_PROMPT_MODIS_PRODUCTIVITY
     ),
     makeLayerDefinition(
         "GPP",
-        annualScaledFirst(MODIS_PRODUCTIVITY_DATASET, "Gpp", 0.0001),
+        imageSummary(MODIS_PRODUCTIVITY_DATASET, annualScaledFirst(MODIS_PRODUCTIVITY_DATASET, "Gpp", 0.0001)),
         { min: 0, max: 4 },
         YEAR_PROMPT_MODIS_PRODUCTIVITY
     ),
     makeLayerDefinition(
         "Maximum annual temperature (C)",
-        annualMaxTemperatureForYear,
+        annualSummary(ERA5_DAILY_DATASET, annualMaxTemperatureForYear),
         { min: 0, max: 45 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Mean annual temperature (C)",
-        annualMeanTemperatureForYear,
+        annualSummary(ERA5_MONTHLY_DATASET, annualMeanTemperatureForYear),
         { min: -20, max: 30 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Median annual temperature (C)",
-        annualMedianTemperatureForYear,
+        annualSummary(ERA5_MONTHLY_DATASET, annualMedianTemperatureForYear),
         { min: -20, max: 30 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Minimum annual temperature (C)",
-        annualMinTemperatureForYear,
+        annualSummary(ERA5_DAILY_DATASET, annualMinTemperatureForYear),
         { min: -40, max: 20 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Annual precipitation (mm)",
-        annualPrecipForYear,
+        annualSummary(ERA5_DAILY_DATASET, annualPrecipForYear),
         { min: 0, max: 3000 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
@@ -584,19 +637,19 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "Interannual rainfall variability (CV%, 10-year)",
-        interannualRainfallVariability,
+        annualSummary(ERA5_DAILY_DATASET, interannualRainfallVariability),
         { min: 0, max: 50 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Drought mean (SPI 30-day)",
-        gridmetDroughtMean,
+        annualSummary(GRIDMET_DROUGHT_DATASET, gridmetDroughtMean),
         { min: -2, max: 2 },
         YEAR_PROMPT_GRIDMET_DROUGHT
     ),
     makeLayerDefinition(
         "Drought 5th percentile (SPI 30-day)",
-        gridmetDroughtFifthPercentile,
+        annualSummary(GRIDMET_DROUGHT_DATASET, gridmetDroughtFifthPercentile),
         { min: -3, max: 1 },
         YEAR_PROMPT_GRIDMET_DROUGHT
     ),
@@ -608,25 +661,25 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "Annual variation in water presence",
-        waterPresenceAnnualVariation,
+        annualSummary(JRC_MONTHLY_WATER_DATASET, waterPresenceAnnualVariation),
         { min: 0, max: 0.5 },
         YEAR_PROMPT_JRC_WATER
     ),
     makeLayerDefinition(
         "Distance to streams (m)",
-        distanceToStreams,
+        imageSummary(MERIT_HYDRO_DATASET, distanceToStreams),
         { min: 1, max: 5000 },
         YEAR_PROMPT_STATIC
     ),
     makeLayerDefinition(
         "Soil organic carbon (10 cm, g/kg)",
-        soilOrganicCarbon10cm,
+        imageSummary(ISRIC_SOC_DATASET, soilOrganicCarbon10cm),
         { min: 0, max: 25 },
         YEAR_PROMPT_STATIC
     ),
     makeLayerDefinition(
         "Soil moisture annual mean (GLDAS 10-40 cm)",
-        gldasAnnualSoilMoisture,
+        annualSummary(GLDAS_DATASET, gldasAnnualSoilMoisture),
         { min: 0, max: 150 },
         YEAR_PROMPT_GLDAS
     ),
@@ -638,13 +691,13 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "Topographic diversity (ALOS)",
-        alosTopographicDiversity,
+        imageSummary(ALOS_TOPO_DIVERSITY_DATASET, alosTopographicDiversity),
         { min: 0, max: 1 },
         YEAR_PROMPT_STATIC
     ),
     makeLayerDefinition(
         "Annual evapotranspiration (MODIS ET, mm)",
-        modisAnnualEvapotranspiration,
+        annualSummary(MODIS_ET_DATASET, modisAnnualEvapotranspiration),
         { min: 0, max: 1500 },
         YEAR_PROMPT_MODIS_ET
     ),

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -22,6 +22,25 @@ DEFAULT_ANALYSIS_CONFIG_PATH = (
 BAND_COLUMN_PATTERN = re.compile(r"^y(?P<year>\d{4})_(?P<band_id>d\d+)_")
 VALID_BAND_ROLES = {"reference", "response", "predictor"}
 VALID_DATA_TYPES = {"binary", "continuous", "categorical"}
+INTERPOLATION_METHODS = ("nearest", "bilinear", "bicubic")
+DEFAULT_INTERPOLATION = MappingProxyType({
+    "era5_daily": "bilinear",
+    "era5_monthly": "bilinear",
+    "gridmet_drought": "bilinear",
+    "gldas": "bilinear",
+    "smap": "bilinear",
+    "landsat_ndvi": "nearest",
+    "modis_phenology": "nearest",
+    "short_vegetation_height": "nearest",
+    "modis_vegetation_cover": "nearest",
+    "modis_lai_fpar": "nearest",
+    "modis_productivity": "nearest",
+    "jrc_monthly_water": "nearest",
+    "merit_hydro": "nearest",
+    "isric_soil_organic_carbon": "nearest",
+    "alos_topographic_diversity": "nearest",
+    "modis_evapotranspiration": "nearest",
+})
 
 
 @dataclass(frozen=True)
@@ -180,6 +199,7 @@ class RasterStackConfiguration:
         reference: Reference-site thresholds.
         datasets: Earth Engine dataset IDs keyed by stable aliases.
         bands: Ordered raster bands included in this stack.
+        interpolation: Effective resampling method by configurable source alias.
     """
 
     raster_configuration_sha256: str
@@ -197,6 +217,9 @@ class RasterStackConfiguration:
     reference: ReferenceSettings
     datasets: Mapping[str, str]
     bands: tuple[RasterBandDefinition, ...]
+    interpolation: Mapping[str, str] = field(
+        default_factory=lambda: DEFAULT_INTERPOLATION, kw_only=True
+    )
 
     def band_names(self, year: int | None = None) -> tuple[str, ...]:
         """Return ordered export names for the configured bands.
@@ -317,7 +340,8 @@ class AnalysisConfiguration(RasterStackConfiguration):
 
 
 def _parse_raster_stack_configuration(
-    raw_configuration: Mapping[str, Any], *, year: int | None
+    raw_configuration: Mapping[str, Any], *, year: int | None,
+    interpolation: Mapping[str, str] | None = None,
 ) -> RasterStackConfiguration:
     """Read the scientific sections of a parsed TOML analysis definition.
 
@@ -328,6 +352,7 @@ def _parse_raster_stack_configuration(
         raw_configuration: Parsed TOML containing stack, grid, reference,
             datasets and bands, plus analysis.year when no year is supplied.
         year: Source-data year, or None to read analysis.year from the TOML.
+        interpolation: Optional per-source overrides of the TOML settings.
 
     Returns:
         Validated scientific settings and a checksum of the settings that
@@ -420,6 +445,24 @@ def _parse_raster_stack_configuration(
         raise ValueError(
             "Reference-condition modeling supports at most one categorical predictor."
         )
+    methods = {
+        key: default for key, default in DEFAULT_INTERPOLATION.items() if key in dataset_ids
+    }
+    for overrides in (raw_configuration.get("interpolation", {}), interpolation):
+        if overrides is None:
+            continue
+        if not isinstance(overrides, Mapping):
+            raise ValueError("Interpolation settings must map dataset aliases to methods.")
+        for key, method in overrides.items():
+            if key not in methods:
+                raise ValueError(f"Dataset {key!r} does not support interpolation settings.")
+            if method not in INTERPOLATION_METHODS:
+                raise ValueError(f"Interpolation for {key!r} must be one of {INTERPOLATION_METHODS}.")
+            methods[key] = method
+    # Preserve the existing v4 cache key when all pixel values use the defaults.
+    nondefault_methods = {
+        key: method for key, method in methods.items() if method != DEFAULT_INTERPOLATION[key]
+    }
     raster_configuration_bytes = json.dumps(
         {
             "year": analysis_year,
@@ -428,6 +471,7 @@ def _parse_raster_stack_configuration(
             "reference": reference_section,
             "datasets": dataset_ids,
             "bands": raw_configuration["bands"],
+            **({"interpolation": nondefault_methods} if nondefault_methods else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -466,11 +510,13 @@ def _parse_raster_stack_configuration(
         ),
         datasets=MappingProxyType(dataset_ids),
         bands=band_definitions,
+        interpolation=MappingProxyType(methods),
     )
 
 
 def load_raster_stack_configuration(
-    configuration_path: Path, *, year: int | None = None
+    configuration_path: Path, *, year: int | None = None,
+    interpolation: Mapping[str, str] | None = None,
 ) -> RasterStackConfiguration:
     """Load Earth Engine variables and their grid without a local analysis AOI.
 
@@ -482,6 +528,8 @@ def load_raster_stack_configuration(
         configuration_path: TOML containing stack, grid, reference, datasets
             and ordered bands. analysis.year is required when year is omitted.
         year: Optional source-data year overriding analysis.year in the file.
+        interpolation: Optional dataset aliases mapped to nearest, bilinear or
+            bicubic. Supplied methods override the TOML interpolation table.
 
     Returns:
         Validated stack settings and ordered band definitions.
@@ -494,7 +542,9 @@ def load_raster_stack_configuration(
     """
     with configuration_path.expanduser().resolve().open("rb") as configuration_file:
         raw_configuration = tomllib.load(configuration_file)
-    return _parse_raster_stack_configuration(raw_configuration, year=year)
+    return _parse_raster_stack_configuration(
+        raw_configuration, year=year, interpolation=interpolation
+    )
 
 
 def load_analysis_configuration(
@@ -636,6 +686,7 @@ def load_analysis_configuration(
             raster_stack.stream_upstream_area_threshold_km2
         ),
         grid=raster_stack.grid,
+        interpolation=raster_stack.interpolation,
         reference=raster_stack.reference,
         sampling=SamplingSettings(
             block_size_meters=int(sampling_section["block_size_meters"]),

@@ -157,7 +157,7 @@ request_retry_count = 1
 #     The value 25 treats cells draining at least 25 km2 as streams.
 [stack]
 name = "nhi_reference_condition"
-version = 3
+version = 4
 minimum_year = 2015
 maximum_year = 2019
 reference_start_year = 2001
@@ -250,6 +250,13 @@ smap = "NASA/SMAP/SPL4SMGP/008"
 modis_evapotranspiration = "MODIS/061/MOD16A2GF"
 srtm_landforms = "CSP/ERGo/1_0/Global/SRTM_landforms"
 alos_topographic_diversity = "CSP/ERGo/1_0/Global/ALOS_topoDiversity"
+
+# Optional overrides for continuous outputs. Keys use the dataset aliases above.
+# Choose "nearest", "bilinear" or "bicubic". The coarse climate, drought, soil
+# moisture and snow sources default to bilinear. Other sources default to nearest.
+# [interpolation]
+# era5_daily = "nearest"
+# landsat_ndvi = "bicubic"
 
 # The repeated [[bands]] tables below are the stack, not an independent catalog.
 # Change them to add, remove, reorder, relabel, or reclassify a data layer. Use

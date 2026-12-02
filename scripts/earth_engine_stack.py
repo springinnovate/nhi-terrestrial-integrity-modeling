@@ -206,6 +206,10 @@ def build_earth_engine_stack(
         growing_season_mask = image_day_constant.gte(greenup).And(
             image_day_constant.lte(senescence)
         )
+        # Interpolate the weather field before applying the finer MODIS dates.
+        weather_method = configuration.interpolation["era5_daily"]
+        if weather_method != "nearest":
+            image = image.resample(weather_method)
         return image.updateMask(growing_season_mask)
 
     growing_season_daily = era5_daily.map(apply_growing_season_mask)
@@ -243,9 +247,9 @@ def build_earth_engine_stack(
         .map(lambda image: image.gt(0).unmask(0))
         .sum()
     )
+    monthly_water = annual_collection(dataset_ids["jrc_monthly_water"], analysis_year)
     water_presence_variation = (
-        annual_collection(dataset_ids["jrc_monthly_water"], analysis_year)
-        .select("water")
+        monthly_water.select("water")
         .map(lambda image: image.eq(2).updateMask(image.neq(0)))
         .reduce(ee.Reducer.stdDev())
     )
@@ -261,12 +265,11 @@ def build_earth_engine_stack(
         .multiply(ee.Image.pixelArea().sqrt())
     )
     gldas_annual = annual_collection(dataset_ids["gldas"], analysis_year)
+    evapotranspiration_collection = annual_collection(
+        dataset_ids["modis_evapotranspiration"], analysis_year
+    )
     modis_evapotranspiration = (
-        annual_collection(
-            dataset_ids["modis_evapotranspiration"],
-            analysis_year,
-        )
-        .select("ET")
+        evapotranspiration_collection.select("ET")
         .map(lambda image: image.multiply(0.1))
         .sum()
     )
@@ -378,14 +381,48 @@ def build_earth_engine_stack(
     if any(band.computation == "landform_type" for band in configuration.bands):
         computed_images_by_name["landform_type"] = ee.Image(dataset_ids["srtm_landforms"]).select("constant")
 
-    configured_band_images = [
-        ee.Image(computed_images_by_name[band_definition.computation]).rename(
-            band_name
-        )
-        for band_definition, band_name in zip(
-            configuration.bands,
-            configuration.band_names(),
-            strict=True,
-        )
-    ]
+    # Reductions need a source grid. Single-image products already carry theirs,
+    # except stream distance which also depends on the requested pixel area.
+    summary_collections = {
+        "era5_daily": era5_daily,
+        "era5_monthly": era5_monthly,
+        "gridmet_drought": gridmet_drought,
+        "gldas": gldas_annual,
+        "smap": annual_collection(dataset_ids["smap"], analysis_year),
+        "landsat_ndvi": landsat_ndvi,
+        "modis_lai_fpar": lai_fpar_collection,
+        "modis_evapotranspiration": evapotranspiration_collection,
+        "jrc_monthly_water": monthly_water,
+    }
+    def interpolate_summary(image: ee.Image, source: str) -> ee.Image:
+        method = configuration.interpolation.get(source, "nearest")
+        if method == "nearest":
+            return image
+        if source in summary_collections:
+            first = summary_collections[source].first()
+            native_grid = first.select(0).projection()
+            if dataset_ids[source] == "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_NDVI":
+                # This global composite reports a one-degree placeholder grid.
+                # Evaluate NDVI at its 30 m product resolution before interpolation.
+                native_grid = native_grid.atScale(30)
+            # Empty SMAP years have no observation that defines a grid.
+            return ee.Image(ee.Algorithms.If(
+                first, image.setDefaultProjection(native_grid).resample(method), image
+            ))
+        if source == "merit_hydro":
+            image = image.setDefaultProjection(streams.projection())
+        return image.toFloat().resample(method)
+
+    configured_band_images = []
+    for band, name in zip(configuration.bands, configuration.band_names(), strict=True):
+        image = computed_images_by_name[band.computation]
+        # Mixed-source growing-season bands already interpolate the daily climate.
+        # Counts, class labels and the reference mask must retain discrete values.
+        if (
+            band.data_type == "continuous"
+            and len(band.source_dataset_keys) == 1
+            and band.computation not in ("growing_season_count", "burned_month_count")
+        ):
+            image = interpolate_summary(image, band.source_dataset_keys[0])
+        configured_band_images.append(image.rename(name))
     return ee.Image.cat(*configured_band_images).toFloat()

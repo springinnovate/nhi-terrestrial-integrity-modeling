@@ -193,6 +193,7 @@ def cache_aoi_tiles(
             analysis_configuration.raster_configuration_sha256
         ),
         "datasets": dict(analysis_configuration.datasets),
+        "interpolation": dict(analysis_configuration.interpolation),
         "year": analysis_configuration.year,
         "reference_thresholds": asdict(analysis_configuration.reference),
         "bands": [

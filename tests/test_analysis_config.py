@@ -193,6 +193,27 @@ class AnalysisConfigurationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between 2017 and 2020"):
             load_raster_stack_configuration(configuration_path, year=2016)
 
+    def test_interpolation_settings_and_cache_identity(self) -> None:
+        default = load_analysis_configuration()
+        explicit = load_raster_stack_configuration(
+            default.path, interpolation=dict(default.interpolation)
+        )
+        self.assertEqual(default.raster_configuration_sha256, explicit.raster_configuration_sha256)
+        choices = {"landsat_ndvi": "bicubic", "era5_daily": "nearest"}
+        overridden = load_raster_stack_configuration(default.path, interpolation=choices)
+        self.assertNotEqual(default.raster_configuration_sha256, overridden.raster_configuration_sha256)
+        config = self.temporary_path / "interpolation.toml"
+        config.write_text(default.path.read_text(encoding="utf-8") + (
+            '\n[interpolation]\nera5_daily = "nearest"\nlandsat_ndvi = "bicubic"\n'
+        ), encoding="utf-8")
+        self.assertEqual(overridden, load_raster_stack_configuration(config))
+        self.assertEqual(explicit, load_raster_stack_configuration(
+            config, interpolation={"era5_daily": "bilinear", "landsat_ndvi": "nearest"}
+        ))
+        for invalid in ({"gldas": "cubic"}, {"srtm_landforms": "bilinear"}, {"unknown": "nearest"}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "[Ii]nterpolation"):
+                load_raster_stack_configuration(default.path, interpolation=invalid)
+
     def test_loads_default_39_band_pipeline_contract(self) -> None:
         """Expose the existing stack through configured names and roles."""
 
@@ -203,7 +224,7 @@ class AnalysisConfigurationTest(unittest.TestCase):
             configuration.analysis_name,
         )
         self.assertEqual("nhi_reference_condition", configuration.stack_name)
-        self.assertEqual(3, configuration.stack_version)
+        self.assertEqual(4, configuration.stack_version)
         self.assertEqual(2018, configuration.year)
         self.assertEqual("South Africa", configuration.display_name)
         self.assertTrue(configuration.aoi_path.is_file())
