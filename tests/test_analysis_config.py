@@ -203,7 +203,7 @@ class AnalysisConfigurationTest(unittest.TestCase):
             configuration.analysis_name,
         )
         self.assertEqual("nhi_reference_condition", configuration.stack_name)
-        self.assertEqual(3, configuration.stack_version)
+        self.assertEqual(4, configuration.stack_version)
         self.assertEqual(2018, configuration.year)
         self.assertEqual("South Africa", configuration.display_name)
         self.assertTrue(configuration.aoi_path.is_file())

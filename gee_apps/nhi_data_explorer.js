@@ -227,6 +227,14 @@ function toMillimeters(image) {
     return image.multiply(1000);
 }
 
+// Restore the source grid of a temporal summary before interpolating it.
+function bilinearSummary(dataset, build) {
+    return function (year) {
+        var nativeGrid = ee.Image(annualFirst(dataset, year)).select(0).projection();
+        return build(year).setDefaultProjection(nativeGrid).resample("bilinear");
+    };
+}
+
 function era5DailyForYear(year) {
     return annualCollection(ERA5_DAILY_DATASET, year);
 }
@@ -279,7 +287,7 @@ function growingSeasonDailyForYear(year) {
             .gte(greenup)
             .and(ee.Image.constant(imageDay).lte(senescence));
 
-        return image.updateMask(growingSeasonMask);
+        return image.resample("bilinear").updateMask(growingSeasonMask);
     });
 }
 
@@ -379,14 +387,14 @@ function modisAnnualEvapotranspiration(year) {
 }
 
 function positiveSnowDepthMean(dataset, bandName) {
-    return function (year) {
+    return bilinearSummary(dataset, function (year) {
         return annualCollection(dataset, year)
             .select(bandName)
             .map(function (image) {
                 return image.updateMask(image.gt(0));
             })
             .mean();
-    };
+    });
 }
 
 function makeLayerDefinition(name, build, defaultRange, yearPrompt) {
@@ -542,31 +550,31 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "Maximum annual temperature (C)",
-        annualMaxTemperatureForYear,
+        bilinearSummary(ERA5_DAILY_DATASET, annualMaxTemperatureForYear),
         { min: 0, max: 45 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Mean annual temperature (C)",
-        annualMeanTemperatureForYear,
+        bilinearSummary(ERA5_MONTHLY_DATASET, annualMeanTemperatureForYear),
         { min: -20, max: 30 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Median annual temperature (C)",
-        annualMedianTemperatureForYear,
+        bilinearSummary(ERA5_MONTHLY_DATASET, annualMedianTemperatureForYear),
         { min: -20, max: 30 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Minimum annual temperature (C)",
-        annualMinTemperatureForYear,
+        bilinearSummary(ERA5_DAILY_DATASET, annualMinTemperatureForYear),
         { min: -40, max: 20 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Annual precipitation (mm)",
-        annualPrecipForYear,
+        bilinearSummary(ERA5_DAILY_DATASET, annualPrecipForYear),
         { min: 0, max: 3000 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
@@ -584,19 +592,19 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "Interannual rainfall variability (CV%, 10-year)",
-        interannualRainfallVariability,
+        bilinearSummary(ERA5_DAILY_DATASET, interannualRainfallVariability),
         { min: 0, max: 50 },
         YEAR_PROMPT_ERA5_COMPLETE_YEARS
     ),
     makeLayerDefinition(
         "Drought mean (SPI 30-day)",
-        gridmetDroughtMean,
+        bilinearSummary(GRIDMET_DROUGHT_DATASET, gridmetDroughtMean),
         { min: -2, max: 2 },
         YEAR_PROMPT_GRIDMET_DROUGHT
     ),
     makeLayerDefinition(
         "Drought 5th percentile (SPI 30-day)",
-        gridmetDroughtFifthPercentile,
+        bilinearSummary(GRIDMET_DROUGHT_DATASET, gridmetDroughtFifthPercentile),
         { min: -3, max: 1 },
         YEAR_PROMPT_GRIDMET_DROUGHT
     ),
@@ -626,7 +634,7 @@ var LAYER_DEFINITIONS = [
     ),
     makeLayerDefinition(
         "Soil moisture annual mean (GLDAS 10-40 cm)",
-        gldasAnnualSoilMoisture,
+        bilinearSummary(GLDAS_DATASET, gldasAnnualSoilMoisture),
         { min: 0, max: 150 },
         YEAR_PROMPT_GLDAS
     ),

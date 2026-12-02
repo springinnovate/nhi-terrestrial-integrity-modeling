@@ -68,6 +68,26 @@ class EarthEngineStackTest(unittest.TestCase):
                 graphs[scientific.year] = actual
         self.assertNotEqual(graphs[2018], graphs[2019])
 
+    def test_bilinear_interpolation_of_coarse_predictors(self) -> None:
+        """Inspect each output band's reprojection in the offline EE graph."""
+        stack = load_analysis_configuration()
+        coarse_sources = {"era5_daily", "era5_monthly", "gridmet_drought", "gldas", "smap"}
+        for band in stack.bands:
+            with self.subTest(band=band.computation):
+                single_band = build_earth_engine_stack(replace(stack, bands=(band,)))
+                graph = single_band.serialize()
+                coarse = bool(coarse_sources.intersection(band.source_dataset_keys))
+                self.assertEqual(coarse, '"Image.resample"' in graph)
+                if coarse:
+                    self.assertIn('"bilinear"', graph)
+                    # Growing-season masks use finer MODIS dates. Only the
+                    # single-source summaries need an explicit native grid.
+                    self.assertEqual(
+                        "modis_phenology" not in band.source_dataset_keys,
+                        '"Image.setDefaultProjection"' in graph,
+                    )
+
+
 @unittest.skipUnless(
     os.environ.get("HABITAT_EARTH_ENGINE_PROJECT")
     and os.environ.get("HABITAT_EARTH_ENGINE_CREDENTIALS_FILE"),

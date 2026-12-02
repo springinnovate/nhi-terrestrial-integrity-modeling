@@ -206,7 +206,8 @@ def build_earth_engine_stack(
         growing_season_mask = image_day_constant.gte(greenup).And(
             image_day_constant.lte(senescence)
         )
-        return image.updateMask(growing_season_mask)
+        # Interpolate the weather field before applying the finer MODIS dates.
+        return image.resample("bilinear").updateMask(growing_season_mask)
 
     growing_season_daily = era5_daily.map(apply_growing_season_mask)
     rainfall_start_year = max(
@@ -377,6 +378,29 @@ def build_earth_engine_stack(
 
     if any(band.computation == "landform_type" for band in configuration.bands):
         computed_images_by_name["landform_type"] = ee.Image(dataset_ids["srtm_landforms"]).select("constant")
+
+    # Temporal reductions need a native grid before Earth Engine can resample
+    # them. Compute extrema, rainfall CV and positive-snow means on that grid.
+    smap_annual = annual_collection(dataset_ids["smap"], analysis_year)
+    for collection, computations in (
+        (era5_daily, (
+            "maximum_annual_temperature", "minimum_annual_temperature",
+            "annual_precipitation", "interannual_rainfall_variability",
+        )),
+        (era5_monthly, ("mean_annual_temperature", "median_annual_temperature")),
+        (gridmet_drought, ("mean_drought", "drought_fifth_percentile")),
+        (gldas_annual, ("soil_moisture", "gldas_snow_depth")),
+        (smap_annual, ("smap_snow_depth",)),
+    ):
+        first_image = collection.first()
+        native_grid = first_image.select(0).projection()
+        for computation in computations:
+            summary = computed_images_by_name[computation]
+            # An empty source year has no native grid (e.g. missing SMAP).
+            computed_images_by_name[computation] = ee.Image(ee.Algorithms.If(
+                first_image, summary.setDefaultProjection(native_grid).resample("bilinear"),
+                summary,
+            ))
 
     configured_band_images = [
         ee.Image(computed_images_by_name[band_definition.computation]).rename(

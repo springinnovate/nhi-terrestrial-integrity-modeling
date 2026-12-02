@@ -475,6 +475,14 @@ by 128 pixel tiles in the NSIDC EASE-Grid 2.0 Global equal-area projection
 reuse the same cache files. The default complete stack is available for 2015 through
 2019.
 
+On the 500 m grid, stack version 4 uses bilinear interpolation for ERA5 climate,
+gridMET drought, GLDAS soil moisture and snow depth, and SMAP snow depth.
+Annual statistics are computed on each source grid before interpolation. For
+growing-season climate, the stack interpolates daily ERA5 values before applying
+each pixel's MODIS season dates. Landform classes and binary masks use nearest
+neighbor. If you maintain a copy of the version 3 TOML, increment `stack.version`
+before fetching tiles so the cache uses a new directory for the updated values.
+
 One TOML file defines the analysis name, AOI, year, Earth Engine project, cache
 and grid, reference thresholds, sampling, model settings, inference settings and
 datasets. Local paths are relative to the TOML. Each `[[bands]]` entry selects

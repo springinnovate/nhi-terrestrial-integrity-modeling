@@ -157,7 +157,7 @@ request_retry_count = 1
 #     The value 25 treats cells draining at least 25 km2 as streams.
 [stack]
 name = "nhi_reference_condition"
-version = 3
+version = 4
 minimum_year = 2015
 maximum_year = 2019
 reference_start_year = 2001

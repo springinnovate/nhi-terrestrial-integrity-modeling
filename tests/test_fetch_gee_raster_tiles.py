@@ -259,15 +259,15 @@ class FetchGeeRasterTilesTest(unittest.TestCase):
             reference_definition.source_dataset_keys,
         )
 
-    def test_stack_version_invalidates_ecoregion_restricted_reference_tiles(
+    def test_stack_version_invalidates_nearest_neighbor_tiles(
         self,
     ) -> None:
-        """Use a new namespace after removing the d01 ecoregion restriction."""
+        """Use a new namespace for interpolated coarse predictors."""
 
         stack_identifier = build_stack_identifier(self.default_analysis)
 
-        self.assertEqual(3, self.default_analysis.stack_version)
-        self.assertIn("_v3_", stack_identifier)
+        self.assertEqual(4, self.default_analysis.stack_version)
+        self.assertIn("_v4_", stack_identifier)
 
     def test_request_policy_comes_from_analysis_configuration(self) -> None:
         """Keep Earth Engine request policy in the TOML single source of truth."""
