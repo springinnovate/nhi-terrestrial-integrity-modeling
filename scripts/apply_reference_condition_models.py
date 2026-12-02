@@ -78,7 +78,7 @@ OUTSIDE_TARGET_COLOR = "#E5E7EB"
 INSUFFICIENT_PREDICTOR_COLOR = "#626B73"
 INCOMPLETE_RESPONSE_COLOR = "#C5B8D6"
 AOI_OUTLINE_COLOR = "#374151"
-INFERENCE_CHECKPOINT_SCHEMA_VERSION = 2
+INFERENCE_CHECKPOINT_SCHEMA_VERSION = 3
 MAXIMUM_OUTPUT_RASTER_BLOCK_SIZE = 256
 # Keep parent-process result buffering independent of calculation concurrency.
 # Four tiles amortize reopening the stitched outputs without retaining one
@@ -354,7 +354,7 @@ class InferenceRunSummary:
     observed_minus_expected_path: Path
     standardized_deviation_path: Path
     departure_percentile_path: Path
-    environmental_applicability_path: Path
+    environmental_distance_path: Path
     inference_status_path: Path
     mean_absolute_deviation_figure_path: Path
     reference_similarity_figure_path: Path
@@ -434,7 +434,7 @@ class InferenceArtifactPaths:
     observed_minus_expected: Path
     standardized_deviation: Path
     departure_percentile: Path
-    environmental_applicability: Path
+    environmental_distance: Path
     inference_status: Path
     mean_absolute_deviation_figure: Path
     reference_similarity_figure: Path
@@ -453,7 +453,6 @@ class InferenceOutputStatistics:
     mean_absolute_deviation_counts: np.ndarray
     percentile_value_sums: np.ndarray
     percentile_value_counts: np.ndarray
-    outside_support_counts: np.ndarray
     reference_pixel_counts: np.ndarray
     aoi_pixel_counts: np.ndarray
     outside_target_pixel_counts: np.ndarray
@@ -1554,7 +1553,6 @@ def create_reference_similarity_figure(
     analysis_name: str,
     application_mask_label: str | None,
     artifact_paths: InferenceArtifactPaths,
-    outside_support_counts: np.ndarray,
 ) -> dict[str, object]:
     """Map reference similarity as one minus departure percentile.
 
@@ -1580,7 +1578,6 @@ def create_reference_similarity_figure(
         application_mask_label: Human-readable name for the externally selected
             inference extent, or ``None`` when no mask was supplied.
         artifact_paths: Figure destination and related GeoTIFF paths.
-        outside_support_counts: Scored pixels outside environmental support per display cell.
 
     Returns:
         JSON-ready display dimensions, similarity classes, and counts.
@@ -1624,7 +1621,7 @@ def create_reference_similarity_figure(
         "reference-site area."
     )
     related_geotiffs = {
-        "environmental_applicability": artifact_paths.environmental_applicability.name,
+        "environmental_distance": artifact_paths.environmental_distance.name,
         "reference_departure_percentile": artifact_paths.departure_percentile.name,
         "expected_reference": artifact_paths.expected_reference.name,
         "observed_minus_expected": artifact_paths.observed_minus_expected.name,
@@ -1640,7 +1637,7 @@ def create_reference_similarity_figure(
         f"{related_geotiffs['standardized_deviation']} - standardized differences\n"
         f"{related_geotiffs['inference_status']} - prediction coverage and "
         "exclusion status\n"
-        f"{related_geotiffs['environmental_applicability']} - predictor distance and cutoff flag"
+        f"{related_geotiffs['environmental_distance']} - predictor distance"
     )
     with rc_context({"font.family": "DejaVu Sans", "font.size": 9}):
         figure = Figure(figsize=(11.0, 8.5), facecolor="white")
@@ -1667,19 +1664,6 @@ def create_reference_similarity_figure(
             vmax=4.5,
             zorder=1,
         )
-        # Hatch a display cell when most of its scored source pixels lack support.
-        outside_support = scored_display_mask & (2 * outside_support_counts > departure_percentile_counts)
-        if outside_support.any():
-            axis.pcolor(
-                np.linspace(raster_bounds.left, raster_bounds.right, outside_support.shape[1] + 1),
-                np.linspace(raster_bounds.top, raster_bounds.bottom, outside_support.shape[0] + 1),
-                np.ma.masked_where(~outside_support, outside_support),
-                cmap=ListedColormap(["none"]), hatch="///", edgecolors="#343c40",
-                linewidths=0, zorder=2,
-            )
-            context_handles.append(Patch(
-                facecolor="none", edgecolor="#343c40", hatch="///", label="Most pixels have no match within cutoff",
-            ))
         color_bar = figure.colorbar(
             similarity_image,
             ax=axis,
@@ -1784,7 +1768,6 @@ def create_reference_similarity_figure(
         "display_width": int(mean_display_similarities.shape[1]),
         "display_height": int(mean_display_similarities.shape[0]),
         "colored_display_cells": int(len(displayed_similarities)),
-        "hatched_display_cells": int(outside_support.sum()),
         **context_metadata,
         "contributing_source_pixels": int(departure_percentile_counts.sum()),
         "reference_source_pixels": int(reference_pixel_counts.sum()),
@@ -1875,7 +1858,7 @@ def output_artifacts_are_compatible(
         (artifact_paths.observed_minus_expected, response_count, *float_encoding),
         (artifact_paths.standardized_deviation, response_count, *float_encoding),
         (artifact_paths.departure_percentile, 1, *float_encoding),
-        (artifact_paths.environmental_applicability, 2, *float_encoding),
+        (artifact_paths.environmental_distance, 1, *float_encoding),
         (artifact_paths.inference_status, 2, *status_encoding),
     )
     try:
@@ -2231,7 +2214,7 @@ def write_computed_inference_tiles(
             rasterio.open(artifact_paths.inference_status, "r+")
         )
         applicability_destination = stack.enter_context(
-            rasterio.open(artifact_paths.environmental_applicability, "r+")
+            rasterio.open(artifact_paths.environmental_distance, "r+")
         )
         for computed_tile in computed_tiles:
             for window_result in computed_tile.windows:
@@ -2258,7 +2241,7 @@ def write_computed_inference_tiles(
                     window=destination_window,
                 )
                 applicability_destination.write(
-                    window_result.prediction.environmental_applicability, window=destination_window,
+                    window_result.prediction.environmental_distance, window=destination_window,
                 )
 
 
@@ -2459,8 +2442,8 @@ def write_inference_tiles(
         )
         applicability_destination = stack.enter_context(
             rasterio.open(
-                artifact_paths.environmental_applicability, output_mode,
-                **({**float_profile, "count": 2} if output_mode == "w" else {}),
+                artifact_paths.environmental_distance, output_mode,
+                **({**float_profile, "count": 1} if output_mode == "w" else {}),
             )
         )
         status_destination = stack.enter_context(
@@ -2531,8 +2514,8 @@ def write_inference_tiles(
             status_destination.set_band_description(2, "imputed_predictor_count")
             applicability_destination.descriptions = environmental_applicability.BAND_NAMES
             applicability_destination.update_tags(
-                artifact_type="environmental_applicability", **shared_output_tags,
-                **environmental_applicability.raster_tags(reference_calibration.applicability),
+                artifact_type="environmental_distance", **shared_output_tags,
+                **environmental_applicability.raster_tags(),
             )
             for output_band_index, response_model in enumerate(
                 response_models,
@@ -2848,7 +2831,6 @@ def summarize_inference_outputs(
     response_statistics = {
         model.response_band: ResponseStatistics() for model in response_models
     }
-    outside_support_counts = np.zeros_like(percentile_value_counts)
     departure_percentile_statistics = DeparturePercentileStatistics()
     aoi_pixel_count = 0
     target_pixel_count = 0
@@ -2860,7 +2842,6 @@ def summarize_inference_outputs(
         rasterio.open(artifact_paths.expected_reference) as expected_source,
         rasterio.open(artifact_paths.standardized_deviation) as standardized_source,
         rasterio.open(artifact_paths.departure_percentile) as percentile_source,
-        rasterio.open(artifact_paths.environmental_applicability) as applicability_source,
         rasterio.open(artifact_paths.inference_status) as status_source,
     ):
         for cached_tile in tqdm(
@@ -3050,13 +3031,6 @@ def summarize_inference_outputs(
                         display_cell_indices[percentile_validity],
                         1,
                     )
-                    outside_support = (
-                        applicability_source.read(1, window=destination_window)
-                        == environmental_applicability.OUTSIDE
-                    )
-                    np.add.at(outside_support_counts.ravel(), display_cell_indices[
-                        percentile_validity & outside_support
-                    ], 1)
                     np.add.at(
                         reference_pixel_counts.ravel(),
                         display_cell_indices[reference_pixel_mask],
@@ -3090,7 +3064,6 @@ def summarize_inference_outputs(
         mean_absolute_deviation_counts=mean_absolute_deviation_counts,
         percentile_value_sums=percentile_value_sums,
         percentile_value_counts=percentile_value_counts,
-        outside_support_counts=outside_support_counts,
         reference_pixel_counts=reference_pixel_counts,
         aoi_pixel_counts=aoi_pixel_counts,
         outside_target_pixel_counts=outside_target_pixel_counts,
@@ -3197,7 +3170,7 @@ def run_reference_condition_inference(
         inference_status=(
             resolved_output_directory / f"{analysis_slug}_inference_status.tif"
         ),
-        environmental_applicability=resolved_output_directory / f"{analysis_slug}_environmental_applicability.tif",
+        environmental_distance=resolved_output_directory / f"{analysis_slug}_environmental_distance.tif",
         mean_absolute_deviation_figure=(
             resolved_output_directory
             / f"{analysis_slug}_mean_absolute_standardized_deviation.png"
@@ -3361,7 +3334,6 @@ def run_reference_condition_inference(
         analysis_configuration.display_name,
         analysis_configuration.inference.application_mask_label,
         artifact_paths,
-        output_statistics.outside_support_counts,
     )
     elapsed_seconds = time.perf_counter() - started
     departure_percentile_summary = departure_percentile_statistics.summarize()
@@ -3407,7 +3379,7 @@ def run_reference_condition_inference(
             artifact_paths.departure_percentile
         ),
         "inference_status": str(artifact_paths.inference_status),
-        "environmental_applicability": str(artifact_paths.environmental_applicability),
+        "environmental_distance": str(artifact_paths.environmental_distance),
         "mean_absolute_standardized_deviation_figure": str(
             artifact_paths.mean_absolute_deviation_figure
         ),
@@ -3525,8 +3497,8 @@ def run_reference_condition_inference(
                 "pixel distance"
             ),
         },
-        "environmental_applicability": {
-            **environmental_applicability.raster_tags(reference_calibration.applicability),
+        "environmental_distance": {
+            **environmental_applicability.raster_tags(),
             "validation": (
                 reference_calibration.applicability.validation if reference_calibration.applicability else None
             ),
@@ -3593,7 +3565,7 @@ def run_reference_condition_inference(
         f"{artifact_paths.mean_absolute_deviation_figure}"
     )
     print(f"Departure percentile raster: {artifact_paths.departure_percentile}")
-    print(f"Predictor distance and cutoff flag raster: {artifact_paths.environmental_applicability}")
+    print(f"Predictor distance raster: {artifact_paths.environmental_distance}")
     print(f"Reference similarity score figure: {artifact_paths.reference_similarity_figure}")
     print(f"Completed in {elapsed_seconds:.1f} seconds")
 
@@ -3603,7 +3575,7 @@ def run_reference_condition_inference(
         observed_minus_expected_path=artifact_paths.observed_minus_expected,
         standardized_deviation_path=artifact_paths.standardized_deviation,
         departure_percentile_path=artifact_paths.departure_percentile,
-        environmental_applicability_path=artifact_paths.environmental_applicability,
+        environmental_distance_path=artifact_paths.environmental_distance,
         inference_status_path=artifact_paths.inference_status,
         mean_absolute_deviation_figure_path=(
             artifact_paths.mean_absolute_deviation_figure

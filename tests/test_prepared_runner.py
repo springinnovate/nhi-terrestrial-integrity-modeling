@@ -242,9 +242,8 @@ class PreparedRunnerTests(unittest.TestCase):
                 )
                 for path, expected, descriptions, nodata in (
                     (run.reference_similarity, similarity[None], ("Reference similarity score",), -9999),
-                    (run.environmental_applicability, prediction.environmental_applicability,
-                     ("Predictor distance within 95th-percentile cutoff?",
-                      "Predictor distance to nearest reference (in standard deviations)"), -9999),
+                    (run.environmental_distance, prediction.environmental_distance,
+                     ("Predictor distance to nearest reference (in standard deviations)",), -9999),
                     (run.expected_reference, prediction.expected_reference, response_names, -9999),
                     (run.observed_minus_expected, prediction.observed_minus_expected, response_names, -9999),
                     (run.standardized_deviation, prediction.standardized_deviation, response_names, -9999),
@@ -492,7 +491,7 @@ class PreparedRunnerTests(unittest.TestCase):
         """Compare the rasters' grids, semantics, masks and all stored values."""
         for name in (
             "reference_similarity", "expected_reference", "observed_minus_expected",
-            "standardized_deviation", "inference_status", "environmental_applicability",
+            "standardized_deviation", "inference_status", "environmental_distance",
         ):
             with (
                 self.subTest(output=name),

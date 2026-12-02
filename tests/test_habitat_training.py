@@ -535,7 +535,6 @@ class HabitatTrainingTest(unittest.TestCase):
                 run.output_directory, ordered_models, covariance_shrinkage=0.1,
             )
             expected_distribution = cli_calibration.distribution
-            self.assertEqual(cli_calibration.applicability.cutoff, actual.environmental_applicability.cutoff)
             library_quarters = actual.environmental_applicability.validation["error_by_distance_quarter"]
             cli_quarters = cli_calibration.applicability.validation["error_by_distance_quarter"]
             for library, cli in zip(library_quarters, cli_quarters, strict=True):

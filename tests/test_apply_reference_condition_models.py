@@ -383,7 +383,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         self.assertEqual(5, calibration.reference_row_count)
         self.assertEqual(5, calibration.complete_reference_row_count)
         self.assertEqual(6_000.0, calibration.complete_reference_area_m2)
-        self.assertGreater(calibration.applicability.cutoff, 0)
+        self.assertIsNotNone(calibration.applicability.reference)
         self.assertEqual(calibration.applicability.validation["joint_reference_pixels"], 5)
 
     def test_cli_rejects_legacy_positional_raster_stack(self) -> None:
@@ -652,7 +652,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         similarity_figure_metadata = metadata["reference_departure_percentile"][
             "similarity_figure"
         ]
-        self.assertGreater(similarity_figure_metadata["hatched_display_cells"], 0)
+        self.assertNotIn("hatched_display_cells", similarity_figure_metadata)
         self.assertEqual(
             r"Reference similarity score ($S_i$)",
             similarity_figure_metadata["color_bar_label"],
@@ -683,7 +683,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
                     "synthetic_prairie_standardized_deviation.tif"
                 ),
                 "inference_status": "synthetic_prairie_inference_status.tif",
-                "environmental_applicability": "synthetic_prairie_environmental_applicability.tif",
+                "environmental_distance": "synthetic_prairie_environmental_distance.tif",
             },
             similarity_figure_metadata["related_geotiffs"],
         )
@@ -755,11 +755,10 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
                 configuration, self.model_run_directory, output_directory=self.temporary_path / "env-only",
                 show_progress=False, analysis_cache_tiles=self.analysis_cache_tiles,
             )
-        with rasterio.open(summary.environmental_applicability_path) as dataset:
-            classes = dataset.read(1, masked=True)
-            self.assertEqual(classes.count(), 1)
-            self.assertEqual(classes[0, 2], 0)  # Landform 3 appeared only in the background.
-            self.assertTrue(dataset.read(2, masked=True).mask[0, 2])
+        with rasterio.open(summary.environmental_distance_path) as dataset:
+            self.assertEqual(dataset.count, 1)
+            # Landform 3 occurs only in the background and has no reference distance.
+            self.assertTrue(dataset.read(1, masked=True).mask[0, 2])
         self.assertEqual(summary.departure_percentile_pixels, 0)
 
     def test_resumes_after_a_tile_failure(self) -> None:

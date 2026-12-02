@@ -149,7 +149,7 @@ result = run_habitat_condition(
     categorical_predictor_name='category', samples_per_class_per_block=100, random_seed=17,
     tile_size_pixels=8, window_size_pixels=5, covariance_shrinkage=.1)
 for field in ('reference_similarity', 'expected_reference', 'observed_minus_expected',
-              'standardized_deviation', 'inference_status', 'environmental_applicability'):
+              'standardized_deviation', 'inference_status', 'environmental_distance'):
     assert getattr(result, field).is_file(), field
 with rasterio.open(result.reference_similarity) as source:
     values = source.read(1, masked=True)
