@@ -25,6 +25,22 @@ class EnvironmentalApplicabilityTests(unittest.TestCase):
         self.assertEqual(quarters[-1]["mean_absolute_error"]["tree_cover"], 5)
         np.testing.assert_array_equal(fit.reference.distances(rows[["rain"]].to_numpy()), 0)
 
+    def test_holdout_error_groups_use_the_same_predictor_weights_as_the_map(self):
+        """Weighting the first axis changes which holdout residual is closest."""
+        rows = pd.DataFrame({
+            "x": [-1., 1., 0.8, -1.], "y": [-1., 1., 1., -0.5],
+            "spatial_fold": [1, 1, 2, 2], "area_weight_m2": 1.,
+        })
+        errors = pd.DataFrame({"cover": [1., 2., 3., 4.]})
+        expected = []
+        for index, row in rows.iterrows():
+            training = rows.loc[rows.spatial_fold != row.spatial_fold, ["x", "y"]].to_numpy()
+            differences = (training - row[["x", "y"]].to_numpy()) / training.std(axis=0)
+            expected.append(np.min(np.linalg.norm(differences * [4., 1.], axis=1)))
+        fit = fit_environmental_applicability(rows, ("x", "y"), None, errors, {"x": 4.})
+        quarters = fit.validation["error_by_distance_quarter"]
+        self.assertEqual(quarters[0]["mean_absolute_error"]["cover"], errors.cover.iloc[np.argmin(expected)])
+
     def test_window_reports_exact_matches_novelty_and_unknowns(self):
         training = np.array([[0., 10., 5.], [2., 10., 5.], [4., 10., 9.]])
         reference = ReferenceEnvironments.fit(training, np.ones(3), True)
@@ -39,6 +55,16 @@ class EnvironmentalApplicabilityTests(unittest.TestCase):
         distance, = distance_window(fit, pixels, assessed, -9999.)
         np.testing.assert_allclose(distance[0, :3], [0, unit_distance, 4 * unit_distance])
         np.testing.assert_array_equal(distance[0, 3:], -9999)
+
+    def test_weights_change_nearest_reference_after_standardization(self):
+        """A larger rain weight switches the nearest pixel from dry to wet."""
+        rows = pd.DataFrame({"rain": [0., 2.], "temp": [10., 30.],
+                             "spatial_fold": [1, 2], "area_weight_m2": 1.})
+        errors = pd.DataFrame({"cover": [1., 2.]})
+        point = np.array([[1.5, 12.]])
+        for weights, differences in [(None, (1.5, .2)), ({"rain": 4.}, (2., 1.8))]:
+            fit = fit_environmental_applicability(rows, ("rain", "temp"), None, errors, weights)
+            np.testing.assert_allclose(fit.reference.distances(point), np.linalg.norm(differences) / np.sqrt(2))
 
     def test_missing_holdout_analogues_still_allow_exact_matches(self):
         rows = pd.DataFrame({

@@ -901,24 +901,29 @@ class FittedHabitatCondition:
 def fit_environmental_applicability(
     joint_reference_rows: pd.DataFrame, predictor_names: tuple[str, ...],
     categorical_predictor_name: str | None, response_errors: pd.DataFrame,
+    predictor_distance_weights: dict[str, float] | None = None,
 ) -> EnvironmentalApplicability:
     """Calibrate distances on the selected spatial folds and summarize raw errors in response units.
 
     Rows are the joint score's reference calibration set in the same order as
     response_errors. Predictor names follow raster order (optional landform last).
-    Incomplete environmental records cannot serve as measured analogues.
+    Incomplete environmental records cannot serve as measured analogues. Optional
+    predictor_distance_weights multiply standardized continuous predictors by name.
     """
     predictors = joint_reference_rows.loc[:, predictor_names].to_numpy(dtype=np.float64)
     area = joint_reference_rows["area_weight_m2"].to_numpy(dtype=np.float64)
     folds = joint_reference_rows["spatial_fold"].to_numpy()
     complete = np.isfinite(predictors).all(axis=1)
     has_landform = categorical_predictor_name is not None
+    weight_by_name = predictor_distance_weights or {}
+    continuous_weights = np.array([weight_by_name.get(name, 1.0) for name in predictor_names
+                                   if name != categorical_predictor_name])
     distances = np.full(len(predictors), np.nan)
     for fold in np.unique(folds[complete]):
         training = complete & (folds != fold)
         held_out = complete & (folds == fold)
         if training.any():
-            lookup = ReferenceEnvironments.fit(predictors[training], area[training], has_landform)
+            lookup = ReferenceEnvironments.fit(predictors[training], area[training], has_landform, continuous_weights)
             distances[held_out] = lookup.distances(predictors[held_out])
 
     comparable = np.isfinite(distances)
@@ -941,8 +946,11 @@ def fit_environmental_applicability(
             })
     reference = None
     if complete.any():
-        reference = ReferenceEnvironments.fit(predictors[complete], area[complete], has_landform)
+        reference = ReferenceEnvironments.fit(predictors[complete], area[complete], has_landform, continuous_weights)
     return EnvironmentalApplicability(reference, {
+        "predictor_distance_weights": dict(zip(
+            (name for name in predictor_names if name != categorical_predictor_name), continuous_weights.tolist(),
+        )),
         "joint_reference_pixels": len(predictors),
         "complete_environment_pixels": int(complete.sum()),
         "comparable_holdout_pixels": int(comparable.sum()),
@@ -1141,6 +1149,7 @@ def fit_habitat_condition(
     categorical_predictor_name: str | None,
     response_names: tuple[str, ...],
     covariance_shrinkage: float,
+    predictor_distance_weights: dict[str, float] | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     local_validation_pixel_size_meters: float | None = None,
 ) -> FittedHabitatCondition:
@@ -1169,6 +1178,8 @@ def fit_habitat_condition(
             Responses failing scientific screening are reported and omitted.
         covariance_shrinkage: Preset fraction strictly between zero and one used
             to shrink reference covariance toward its diagonal before inversion.
+        predictor_distance_weights: Positive finite multipliers for standardized continuous
+            predictors in the distance diagnostic. Omitted predictors have weight one.
         progress: Optional phase/completed/total callback. Preparation and
             calibration each report 0 then 1. Fitting counts each validation fold
             and final all-reference fit. Exceptions propagate, allowing the caller
@@ -1191,6 +1202,11 @@ def fit_habitat_condition(
         numpy.linalg.LinAlgError: If the reference covariance cannot be inverted.
     """
 
+    for name, weight in (predictor_distance_weights or {}).items():
+        if name not in predictor_names or name == categorical_predictor_name:
+            raise ValueError(f"Distance weights require a selected continuous predictor: {name}.")
+        if not np.isfinite(weight) or weight <= 0:
+            raise ValueError(f"Distance weight for {name} must be positive and finite.")
     if local_validation_pixel_size_meters is not None and (
         not np.isfinite(local_validation_pixel_size_meters)
         or local_validation_pixel_size_meters <= 0
@@ -1261,7 +1277,7 @@ def fit_habitat_condition(
         prepared.table.loc[complete_reference], predictor_order, categorical_predictor_name,
         pd.DataFrame({
             name: model.observed_minus_expected[complete_reference] for name, model in responses.items()
-        }),
+        }), predictor_distance_weights,
     )
     if progress is not None:
         progress("Calibrating reference departures", 1, 1)
