@@ -76,6 +76,21 @@ class PreparedRasterReader:
     _reference_band: tuple[DatasetReader, int]
     _assessment_band: tuple[WarpedVRT, int] | None
 
+    _prediction_aoi_band: tuple[DatasetReader, int] | None = None
+
+    def read_prediction_aoi(self, window: Window) -> np.ndarray | None:
+        """Read the caller's pre-rasterized area membership for a prediction window.
+
+        Args:
+            window: In-bounds window in the full source grid, including its crop offset.
+
+        Returns:
+            True at defined pixels equal to one, or None to rasterize the polygon.
+        """
+        if self._prediction_aoi_band is None:
+            return None
+        return _read_band_values(*self._prediction_aoi_band, window) == 1
+
     def read_sample_masks(self, window: Window) -> tuple[np.ndarray, np.ndarray]:
         """Read eligibility and reference class for an in-bounds sampling window.
 
@@ -212,6 +227,7 @@ def open_prepared_rasters(
     bands: Sequence[RasterBand],
     reference_mask: RasterBand,
     assessment_mask: RasterBand | None = None,
+    *, prediction_aoi_mask: RasterBand | None = None,
 ) -> Iterator[PreparedRasterReader]:
     """Open aligned EPSG:6933 inputs for sampling and prediction window reads.
 
@@ -225,6 +241,8 @@ def open_prepared_rasters(
             Their order defines the returned value-array order.
         reference_mask: Binary raster band already aligned with the input grid.
         assessment_mask: Optional binary raster band with a defined CRS.
+        prediction_aoi_mask: Optional binary area membership on the exact data grid.
+            One identifies pixels inside the area polygon using its pixel-center rule.
 
     Yields:
         A reader with grid metadata and open source handles. All handles close on
@@ -252,6 +270,10 @@ def open_prepared_rasters(
         reference_band = _open_raster_band(reference_mask, sources, stack)
         if reference_band[0] not in aligned_sources:
             _require_same_grid(reference_band[0], grid)
+        prediction_area = None
+        if prediction_aoi_mask is not None:
+            prediction_area = _open_raster_band(prediction_aoi_mask, sources, stack)
+            _require_same_grid(prediction_area[0], grid)
         assessment_band = None
         if assessment_mask is not None:
             source, index = _open_raster_band(assessment_mask, sources, stack)
@@ -266,4 +288,5 @@ def open_prepared_rasters(
             band_names=names, crs=grid.crs, transform=grid.transform,
             width=grid.width, height=grid.height, _bands=opened_bands,
             _reference_band=reference_band, _assessment_band=assessment_band,
+            _prediction_aoi_band=prediction_area,
         )
