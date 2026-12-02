@@ -340,12 +340,27 @@ class AnalysisConfigurationTest(unittest.TestCase):
 
         first = load_analysis_configuration(first_path)
         second = load_analysis_configuration(second_path)
+        self.assertEqual(first.model.family, "ridge")
 
         self.assertNotEqual(first.configuration_sha256, second.configuration_sha256)
         self.assertEqual(
             first.raster_configuration_sha256,
             second.raster_configuration_sha256,
         )
+
+    def test_reads_and_validates_estimator_settings(self) -> None:
+        path = self.temporary_path / "family.toml"
+        for family in ("lasso", "random_forest", "xgboost", "unknown"):
+            with self.subTest(family=family):
+                path.write_text(MINIMAL_ANALYSIS_TOML.replace(
+                    "[model]", f'[model]\nfamily = "{family}"\nlasso_alpha = 0.025'
+                ), encoding="utf-8")
+                if family == "unknown":
+                    with self.assertRaisesRegex(ValueError, "Model family"):
+                        load_analysis_configuration(path)
+                else:
+                    settings = load_analysis_configuration(path).model
+                    self.assertEqual((settings.family, settings.lasso_alpha), (family, 0.025))
 
     def test_request_policy_change_preserves_raster_cache_identity(self) -> None:
         """Do not redownload pixels when only request transport policy changes."""

@@ -11,6 +11,7 @@ from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_err
 
 from . import habitat_condition
 from .environmental_applicability import EnvironmentalApplicability, ReferenceEnvironments
+from .estimator_settings import EstimatorSettings
 
 
 REGRESSION_METRIC_NAMES = (
@@ -46,17 +47,22 @@ class ReferenceConditionConfiguration:
 
 
 @dataclass(frozen=True)
-class IntegrityConfiguration(ReferenceConditionConfiguration):
-    """Settings for ecological-response screening and GAM fitting.
+class IntegrityConfiguration(ReferenceConditionConfiguration, EstimatorSettings):
+    """Settings for ecological-response screening and fitting.
 
     Attributes:
         minimum_response_coverage: Minimum represented reference-site area
             coverage needed to fit an ecological response.
-        ridge_alpha: L2 regularization strength used by each response model.
+        ridge_alpha: L2 regularization strength for ridge fits.
     """
 
     minimum_response_coverage: float
     ridge_alpha: float
+
+    @property
+    def minimum_training_rows(self) -> int:
+        """Minimum measured references outside a held-out fold for this estimator."""
+        return max(2, self.spline_knot_count) if self.uses_splines else 2
 
 
 @dataclass(frozen=True)
@@ -590,7 +596,6 @@ def summarize_response_coverage(
     usable_reference_area_m2 = float(
         prepared_table.loc[usable_reference_row_mask, "area_weight_m2"].sum()
     )
-    minimum_training_rows = max(2, configuration.spline_knot_count)
     coverage_records = []
     for response_name in response_names:
         finite_response_row_mask = np.isfinite(
@@ -655,7 +660,7 @@ def summarize_response_coverage(
         ):
             status = "no_reference_variation"
         elif (
-            min(fold_training_rows) < minimum_training_rows
+            min(fold_training_rows) < configuration.minimum_training_rows
             or min(fold_validation_rows) < 2
         ):
             status = "insufficient_spatial_fold_support"
@@ -726,7 +731,7 @@ def fit_response_with_spatial_validation(
         prepared_data: Rows and predictor definitions from
             ``prepare_reference_condition_data``.
         response_name: A response column that passed ``summarize_response_coverage``.
-        configuration: Fold count and spline/ridge settings used during screening.
+        configuration: Spatial validation and response-model settings.
         on_fold_complete: Optional notification after each validation fold.
             Exceptions propagate, allowing a caller to cancel before further fits.
 
@@ -759,7 +764,7 @@ def _fit_validated_responses(
     Args:
         prepared: One ordered sample table with fixed predictors and area weights.
         response_names: Responses that passed screening; usable references can differ.
-        configuration: Shared fold, spline and ridge settings.
+        configuration: Shared spatial folds and response-model settings.
         on_fold_complete: Optional per-response held-out fit notification; an
             exception stops the next solver, including within a shared group.
 
@@ -810,6 +815,7 @@ def _fit_validated_responses(
                 validation_table=validation_table,
                 spline_knot_count=configuration.spline_knot_count,
                 ridge_alpha=configuration.ridge_alpha,
+                estimator_settings=configuration,
             )
             for name, model, fold_predictions in fits:
                 if assessment is None:
@@ -973,7 +979,7 @@ def _validation_designs(
         return
     table = prepared.table
     reference = table.loc[table["usable_for_gam"] & table["reference_site"].eq(1)]
-    if len(reference) < max(2, configuration.spline_knot_count) + 2:
+    if len(reference) < configuration.minimum_training_rows + 2:
         return
     regional = reference[["validation_block_column", "validation_block_row"]]
     if (regional.max() - regional.min()).max() > 1:
@@ -1051,7 +1057,7 @@ def _screen_reference_folds(
         )
         support_detail += (
             f"{groups} needs at least 2 measured reference pixels and at least "
-            f"{max(2, configuration.spline_knot_count)} outside it for training. "
+            f"{configuration.minimum_training_rows} outside it for training. "
             "Include more reference pixels with measurements in different patches. "
         )
         for design, fold_configuration in _validation_designs(

@@ -11,6 +11,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from .estimator_settings import EstimatorSettings
+
 
 DEFAULT_ANALYSIS_CONFIG_PATH = (
     Path(__file__).resolve().parents[1]
@@ -112,7 +114,7 @@ class SamplingSettings:
 
 
 @dataclass(frozen=True)
-class ModelSettings:
+class ModelSettings(EstimatorSettings):
     """Store response-model fitting and validation settings.
 
     Attributes:
@@ -643,6 +645,8 @@ def load_analysis_configuration(
             random_seed=int(sampling_section["random_seed"]),
         ),
         model=ModelSettings(
+            family=model_section.get("family", EstimatorSettings.family),
+            lasso_alpha=float(model_section.get("lasso_alpha", EstimatorSettings.lasso_alpha)),
             fold_count=int(model_section["fold_count"]),
             validation_block_size_meters=int(
                 model_section["validation_block_size_meters"]

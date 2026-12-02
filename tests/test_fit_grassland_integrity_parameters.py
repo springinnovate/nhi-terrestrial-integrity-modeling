@@ -437,7 +437,7 @@ class FitGrasslandIntegrityParametersTest(unittest.TestCase):
             fitted_model["analysis_configuration_sha256"],
         )
         self.assertFalse(metadata["model"]["human_impact_predictors"])
-        self.assertIn("Grassland ecological-response GAM validation", report.getvalue())
+        self.assertIn("Grassland ecological-response model validation (ridge)", report.getvalue())
         model_selection_report = summary.report_path.read_text()
         self.assertIn("Important scope limit", model_selection_report)
         for figure_name in expected_diagnostic_figure_names:
