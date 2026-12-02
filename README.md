@@ -241,7 +241,12 @@ local evidence. [Model fitting and validation](scripts/habitat_training.py) · [
 The two predictor outputs show how closely the reference sites represent
 a pixel's combination of environmental conditions. A site
 can have well-represented climate and soils while its vegetation differs from
-what the model expects there.
+what the model expects there. These two outputs adapt Meyer and Pebesma’s
+area-of-applicability method, which measures distance to the nearest training
+observation in predictor space and uses cross-validation to set a cutoff.
+The authors weight predictors by model importance and set their cutoff at the
+largest cross-validated distance after removing outliers.
+[Meyer & Pebesma (2021), *Predicting into unknown space? Estimating the area of applicability of spatial prediction models*](https://besjournals.onlinelibrary.wiley.com/doi/10.1111/2041-210X.13650)
 
 The model uses the reference sample behind the combined similarity score,
 keeping measured values for every retained predictor. It finds the nearest
@@ -251,8 +256,7 @@ predictors, each divided by its represented-area-weighted reference standard
 deviation. To calibrate the map, every held-out reference pixel is compared
 with reference pixels in the other spatial folds, using their scales. The
 cutoff is the area-weighted 95th percentile of the finite held-out distances.
-The full reference sample supplies the lookup for mapping. This adapts the
-predictor-space comparison of [Meyer and Pebesma (2021)](https://doi.org/10.1111/2041-210X.13650).
+The full reference sample supplies the lookup for mapping.
 
 `environmental_applicability.tif` has two Float32 bands, accessible from the
 Python runner as `result.environmental_applicability`. The CLI prefixes this
