@@ -487,6 +487,34 @@ by 128 pixel tiles in the NSIDC EASE-Grid 2.0 Global equal-area projection
 reuse the same cache files. The default complete stack is available for 2015 through
 2019.
 
+On the 500 m grid, stack version 4 uses bilinear interpolation for ERA5 climate,
+gridMET drought, GLDAS soil moisture and snow depth, and SMAP snow depth.
+Annual statistics are computed on each source grid before interpolation. For
+growing-season climate, the stack interpolates daily ERA5 values before applying
+each pixel's MODIS season dates. Landform classes and binary masks use nearest
+neighbor. If you maintain a copy of the version 3 TOML, increment `stack.version`
+before fetching tiles so the cache uses a new directory for the updated values.
+
+To choose interpolation per dataset, add an `[interpolation]` table to the TOML.
+Use `nearest`, `bilinear`, or `bicubic` for each continuous source you want to
+override. For example, these settings change daily ERA5 predictors and Landsat
+NDVI responses independently.
+
+```toml
+[interpolation]
+era5_daily = "nearest"
+landsat_ndvi = "bicubic"
+```
+
+The Python API accepts the same aliases with
+`load_raster_stack_configuration(path, year=2018, interpolation={"era5_daily": "nearest"})`.
+Programmatic choices override the TOML. Explicit defaults reuse the default v4
+cache. Other choices get their own cache, so prepare tiles for the chosen methods.
+MODIS phenology interpolation applies to season length and timing responses.
+Season-date masks, counts, landform classes, and the reference mask retain their
+discrete values. In either standalone Earth Engine script, edit `INTERPOLATION`
+before running it.
+
 One TOML file defines the analysis name, AOI, year, Earth Engine project, cache
 and grid, reference thresholds, sampling, model settings, inference settings and
 datasets. Local paths are relative to the TOML. Each `[[bands]]` entry selects
