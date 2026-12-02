@@ -152,6 +152,7 @@ def run_habitat_condition(
     covariance_shrinkage: float,
     tile_origin: tuple[float, float] = (0, 0),
     assessment_mask: RasterBand | None = None,
+    prediction_aoi_mask: RasterBand | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     output_compression_threads: int = 1,
     prediction_workers: int = 1,
@@ -186,6 +187,9 @@ def run_habitat_condition(
         tile_origin: Finite EPSG:6933 anchor for sampling tile addresses.
         assessment_mask: Optional binary target mask, aligned by the reader using
             nearest resampling. It limits prediction, never sample selection.
+        prediction_aoi_mask: Optional aligned binary raster of the supplied AOI's
+            pixel-center membership. Prediction reads one for inside and zero for
+            outside. Sampling and the output crop still use the original polygon.
         progress: Optional phase/completed/total callback passed through sampling
             and fitting. Prediction counts every output-grid window, including empty
             windows. Raising cancels the run and removes its output files.
@@ -223,7 +227,7 @@ def run_habitat_condition(
     if categorical_predictor_name is not None and categorical_predictor_name not in predictor_names:
         raise ValueError("Select the categorical band among the predictors.")
     with _open_map_inputs(
-        (*predictor_bands, *response_bands), reference_mask, assessment_mask, aoi,
+        (*predictor_bands, *response_bands), reference_mask, assessment_mask, prediction_aoi_mask, aoi,
         output_directory, window_size_pixels, output_compression_threads, prediction_workers,
     ) as reader:
         samples = sample_prepared_rasters(
@@ -260,6 +264,7 @@ def apply_habitat_condition(
     *,
     window_size_pixels: int,
     assessment_mask: RasterBand | None = None,
+    prediction_aoi_mask: RasterBand | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     output_compression_threads: int = 1,
     prediction_workers: int = 1,
@@ -277,13 +282,15 @@ def apply_habitat_condition(
     run_habitat_condition. Progress reports prediction windows. The calibrated
     models, held-out error scales and reference distribution are reused directly.
     prediction_workers uses the same one- or two-worker budget as a fresh run.
+    An optional prediction_aoi_mask supplies the same polygon's pixel-center
+    membership on the full source grid, as in run_habitat_condition.
     """
     if tuple(band.name for band in predictor_bands) != calibration.source_predictor_names:
         raise ValueError("Predictor bands must match the names and order selected for the fit.")
     if tuple(band.name for band in response_bands) != calibration.source_response_names:
         raise ValueError("Response bands must match the names and order selected for the fit.")
     with _open_map_inputs(
-        (*predictor_bands, *response_bands), reference_mask, assessment_mask, aoi,
+        (*predictor_bands, *response_bands), reference_mask, assessment_mask, prediction_aoi_mask, aoi,
         output_directory, window_size_pixels, output_compression_threads, prediction_workers,
     ) as reader:
         return _write_calibrated_maps(
@@ -295,7 +302,7 @@ def apply_habitat_condition(
 @contextmanager
 def _open_map_inputs(
     bands: Sequence[RasterBand], reference_mask: RasterBand, assessment_mask: RasterBand | None,
-    aoi: Polygon | MultiPolygon, output_directory: Path,
+    prediction_aoi_mask: RasterBand | None, aoi: Polygon | MultiPolygon, output_directory: Path,
     window_size_pixels: int, output_compression_threads: int, prediction_workers: int,
 ) -> Iterator[PreparedRasterReader]:
     """Open the prepared inputs and own a new output directory until all maps succeed."""
@@ -310,7 +317,9 @@ def _open_map_inputs(
         raise ValueError("Prediction workers must be 1 or 2.")
     output_directory.mkdir()
     try:
-        with open_prepared_rasters(bands, reference_mask, assessment_mask) as reader:
+        with open_prepared_rasters(
+            bands, reference_mask, assessment_mask, prediction_aoi_mask=prediction_aoi_mask,
+        ) as reader:
             yield reader
     except BaseException:
         shutil.rmtree(output_directory)
@@ -422,11 +431,13 @@ def _write_calibrated_maps(
                         crop.col_off + column, crop.row_off + row,
                         destination_window.width, destination_window.height,
                     )
-                    inside = geometry_mask(
-                        [aoi_geometry],
-                        out_shape=(int(source_window.height), int(source_window.width)),
-                        transform=window_transform(source_window, reader.transform), invert=True,
-                    )
+                    inside = reader.read_prediction_aoi(source_window)
+                    if inside is None:
+                        inside = geometry_mask(
+                            [aoi_geometry],
+                            out_shape=(int(source_window.height), int(source_window.width)),
+                            transform=window_transform(source_window, reader.transform), invert=True,
+                        )
                     if not inside.any():
                         yield destination_window, None
                         continue

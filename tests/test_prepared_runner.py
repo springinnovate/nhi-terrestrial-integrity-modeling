@@ -98,6 +98,7 @@ class PreparedRunnerTests(unittest.TestCase):
         progress: Callable[[str, int, int], None] | None = None,
         categorical_predictor: str | None = "category",
         *, output_compression_threads: int | None = None, prediction_workers: int | None = None,
+        prediction_aoi_mask: RasterBand | None = None,
     ) -> HabitatConditionRun:
         """Calculate this fixture into a new directory.
 
@@ -108,6 +109,7 @@ class PreparedRunnerTests(unittest.TestCase):
             categorical_predictor: Use the category band, or omit it for a continuous-only fit.
             output_compression_threads: Explicit writer budget, or None to test the default.
             prediction_workers: Explicit numerical worker budget, or None to test the default.
+            prediction_aoi_mask: Optional aligned membership raster to use for prediction.
 
         Returns:
             Completed run and its output paths.
@@ -116,6 +118,8 @@ class PreparedRunnerTests(unittest.TestCase):
             {} if output_compression_threads is None
             else {"output_compression_threads": output_compression_threads}
         )
+        if prediction_aoi_mask is not None:
+            options["prediction_aoi_mask"] = prediction_aoi_mask
         if prediction_workers is not None:
             options["prediction_workers"] = prediction_workers
         return run_habitat_condition(
@@ -503,6 +507,23 @@ class PreparedRunnerTests(unittest.TestCase):
                 self.assertEqual(first.tags(), second.tags())
                 np.testing.assert_array_equal(first.read(), second.read())
                 np.testing.assert_array_equal(first.read_masks(), second.read_masks())
+
+    def test_prediction_reads_aligned_area_mask_for_fit_and_application(self) -> None:
+        """Match every output for cropped, disconnected areas without rasterizing prediction windows."""
+        self.aoi = self.split_aoi
+        baseline = self.run_model("vector", self.assessment_band)
+        membership = geometry_mask([mapping(self.aoi)], (24, 24), self.grid, invert=True)
+        area_band = RasterBand("area", self.write_raster("area.tif", membership[None]))
+        with patch("scripts.prepared_runner.geometry_mask", side_effect=AssertionError("area already rasterized")):
+            fitted = self.run_model("raster", self.assessment_band, prediction_aoi_mask=area_band)
+            applied = prepared_runner.apply_habitat_condition(
+                prepared_runner.CalibratedHabitatFit.from_fitted(baseline.fitted),
+                self.predictors, self.responses, self.reference_band, self.aoi,
+                self.directory / "calibrated", window_size_pixels=5,
+                assessment_mask=self.assessment_band, prediction_aoi_mask=area_band,
+            )
+        self.assert_same_maps(baseline, fitted)
+        self.assert_same_maps(baseline, applied)
 
     def test_reuses_calibration_for_smaller_and_larger_masks(self) -> None:
         """Apply one screened fit with two target masks and compare to fresh runs."""

@@ -173,6 +173,9 @@ class PreparedRasterTests(unittest.TestCase):
             ("empty name", (RasterBand("", self.data_path),), self.reference, None),
             ("duplicate name", (*self.bands, RasterBand("first", self.data_path, 2)), self.reference, None),
         )
+        with self.assertRaisesRegex(ValueError, "does not share the grid"):
+            with open_prepared_rasters(self.bands, self.reference, prediction_aoi_mask=RasterBand("area", almost_aligned)):
+                self.fail("A shifted area mask was admitted.")
         for label, bands, reference, assessment in cases:
             with self.subTest(label=label), self.assertRaises(ValueError):
                 with open_prepared_rasters(bands, reference, assessment):
