@@ -380,7 +380,7 @@ def _write_calibrated_maps(
     with ExitStack() as outputs:
         writers = []
         for path, descriptions, is_status in (
-            (result.reference_similarity, ("Reference similarity",), False),
+            (result.reference_similarity, ("Reference similarity score",), False),
             (result.expected_reference, response_names, False),
             (result.observed_minus_expected, response_names, False),
             (result.standardized_deviation, response_names, False),
@@ -401,7 +401,9 @@ def _write_calibrated_maps(
         similarity, expected, departure, standardized, status, applicability = writers
         applicability.update_tags(**raster_tags(calibration.environmental_applicability))
         similarity.update_tags(
-            interpretation="1 - reference departure percentile; higher is more reference-like",
+            interpretation="How closely observed vegetation matches the model's expectation "
+                           "for the pixel's conditions. Scores range from 0 to 1. "
+                           "Higher means a closer match (1 - reference departure percentile).",
             reference_pixels="nodata", value_minimum="0", value_maximum="1",
         )
         status.update_tags(

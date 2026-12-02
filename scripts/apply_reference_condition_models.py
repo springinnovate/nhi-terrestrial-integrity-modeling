@@ -1002,7 +1002,7 @@ def write_inference_report(
             "predictors, and 2 received model predictions. Its second band records "
             "the number of missing predictors before imputation.",
             "",
-            "## Multivariate reference similarity",
+            "## Reference similarity score",
             "",
             (
                 "The calibration uses complete standardized out-of-fold residual "
@@ -1615,9 +1615,9 @@ def create_reference_similarity_figure(
     )
     similarity_color_map = ListedColormap(REFERENCE_SIMILARITY_COLORS)
     similarity_color_map.set_bad((1.0, 1.0, 1.0, 0.0))
-    color_bar_label = r"Reference similarity ($S_i$)"
+    color_bar_label = r"Reference similarity score ($S_i$)"
     figure_caption = (
-        r"Reference similarity $S_i$ is the fraction of represented "
+        r"Reference similarity score $S_i$ is the fraction of represented "
         "reference-site area with a larger combined observed-versus-expected "
         "vegetation difference than the mapped pixel. For example, "
         r"$S_i=0.05$ means the pixel differs more than about 95% of "
@@ -1640,7 +1640,7 @@ def create_reference_similarity_figure(
         f"{related_geotiffs['standardized_deviation']} - standardized differences\n"
         f"{related_geotiffs['inference_status']} - prediction coverage and "
         "exclusion status\n"
-        f"{related_geotiffs['environmental_applicability']} - environmental support and distance"
+        f"{related_geotiffs['environmental_applicability']} - predictor distance and cutoff flag"
     )
     with rc_context({"font.family": "DejaVu Sans", "font.size": 9}):
         figure = Figure(figsize=(11.0, 8.5), facecolor="white")
@@ -1678,7 +1678,7 @@ def create_reference_similarity_figure(
                 linewidths=0, zorder=2,
             )
             context_handles.append(Patch(
-                facecolor="none", edgecolor="#343c40", hatch="///", label="Outside environmental support",
+                facecolor="none", edgecolor="#343c40", hatch="///", label="Most pixels have no match within cutoff",
             ))
         color_bar = figure.colorbar(
             similarity_image,
@@ -1696,7 +1696,7 @@ def create_reference_similarity_figure(
         axis.set_aspect("equal", adjustable="box")
         axis.set_axis_off()
         axis.set_title(
-            f"Similarity to modeled reference condition\n{analysis_name}",
+            f"Reference similarity score\n{analysis_name}",
             fontsize=15,
             weight="bold",
             pad=34,
@@ -1773,7 +1773,7 @@ def create_reference_similarity_figure(
             }
         )
     return {
-        "metric": "reference similarity S_i = 1 - P_i",
+        "metric": "Reference similarity score S_i = 1 - P_i",
         "color_bar_label": color_bar_label,
         "caption": figure_caption,
         "geotiff_footer": geotiff_footer,
@@ -3593,8 +3593,8 @@ def run_reference_condition_inference(
         f"{artifact_paths.mean_absolute_deviation_figure}"
     )
     print(f"Departure percentile raster: {artifact_paths.departure_percentile}")
-    print(f"Environmental applicability raster: {artifact_paths.environmental_applicability}")
-    print(f"Reference similarity figure: {artifact_paths.reference_similarity_figure}")
+    print(f"Predictor distance and cutoff flag raster: {artifact_paths.environmental_applicability}")
+    print(f"Reference similarity score figure: {artifact_paths.reference_similarity_figure}")
     print(f"Completed in {elapsed_seconds:.1f} seconds")
 
     return InferenceRunSummary(

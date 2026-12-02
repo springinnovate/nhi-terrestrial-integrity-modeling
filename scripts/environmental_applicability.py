@@ -8,7 +8,10 @@ import numpy as np
 from sklearn.neighbors import KDTree
 
 
-BAND_NAMES = ("Environmental applicability", "Nearest reference environmental distance")
+BAND_NAMES = (
+    "Predictor distance within 95th-percentile cutoff?",
+    "Predictor distance to nearest reference (in standard deviations)",
+)
 OUTSIDE, WITHIN, UNKNOWN = 0, 1, 2
 
 
@@ -76,9 +79,14 @@ def raster_tags(calibration: EnvironmentalApplicability | None) -> dict[str, str
     """Metadata shared by the library and CLI GeoTIFFs."""
     cutoff = None if calibration is None else calibration.cutoff
     return {
-        "status_0": "outside reference support",
-        "status_1": "within reference support",
-        "status_2": "unknown environmental support",
+        "band_1_description": "Whether the pixel has a reference match within the "
+                              "area-weighted 95th percentile of held-out reference distances.",
+        "band_2_description": "Distance to the reference pixel with the closest predictor "
+                              "values. Each varying predictor is scaled by its reference "
+                              "standard deviation. Zero means an exact match.",
+        "status_0": "No",
+        "status_1": "Yes",
+        "status_2": "Unknown",
         "distance_units": "RMS standardized continuous predictor difference",
         "distance_cutoff_95": "unavailable" if cutoff is None else str(cutoff),
         "reference_pixels": "nodata",

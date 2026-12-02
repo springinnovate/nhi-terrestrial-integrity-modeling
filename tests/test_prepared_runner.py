@@ -241,9 +241,10 @@ class PreparedRunnerTests(unittest.TestCase):
                     habitat_condition.FLOAT_NODATA, 1 - prediction.departure_percentile,
                 )
                 for path, expected, descriptions, nodata in (
-                    (run.reference_similarity, similarity[None], ("Reference similarity",), -9999),
+                    (run.reference_similarity, similarity[None], ("Reference similarity score",), -9999),
                     (run.environmental_applicability, prediction.environmental_applicability,
-                     ("Environmental applicability", "Nearest reference environmental distance"), -9999),
+                     ("Predictor distance within 95th-percentile cutoff?",
+                      "Predictor distance to nearest reference (in standard deviations)"), -9999),
                     (run.expected_reference, prediction.expected_reference, response_names, -9999),
                     (run.observed_minus_expected, prediction.observed_minus_expected, response_names, -9999),
                     (run.standardized_deviation, prediction.standardized_deviation, response_names, -9999),

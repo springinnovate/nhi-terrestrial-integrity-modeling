@@ -545,7 +545,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         self.assertIn("Synthetic Prairie", report)
         self.assertIn("pixel-level `mean(abs(z_j))`", report)
         self.assertIn("fixed linear scale", report)
-        self.assertIn("Multivariate reference similarity", report)
+        self.assertIn("Reference similarity score", report)
         self.assertIn("farther from the reference center than 95%", report)
         self.assertIsNone(metadata["application_mask"])
         self.assertEqual(4, metadata["format_version"])
@@ -644,7 +644,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            "reference similarity S_i = 1 - P_i",
+            "Reference similarity score S_i = 1 - P_i",
             metadata["reference_departure_percentile"]["similarity_figure"][
                 "metric"
             ],
@@ -654,7 +654,7 @@ class ApplyReferenceConditionModelsTest(unittest.TestCase):
         ]
         self.assertGreater(similarity_figure_metadata["hatched_display_cells"], 0)
         self.assertEqual(
-            r"Reference similarity ($S_i$)",
+            r"Reference similarity score ($S_i$)",
             similarity_figure_metadata["color_bar_label"],
         )
         self.assertIn(
