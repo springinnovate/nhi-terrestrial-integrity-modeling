@@ -8,6 +8,13 @@ For example, suppose that within reference sites, pixels with higher-than-predic
 
 The resulting distance therefore reflects not simply how much ecological conditions deviate from expectations, but how unusual those deviations are relative to the patterns of ecological variability observed within reference sites. It is then not unreasonable to say areas with the lower deviation of ecological conditions from expected appear "similar" to those in the base reference areas.
 
+### Reading the two map outputs
+
+| Output | What it tells you |
+| --- | --- |
+| **Reference similarity score** | How closely observed vegetation matches the model’s expectation for the pixel’s conditions. Scores range from 0 to 1. Higher means a closer match. |
+| **Predictor distance to nearest reference (in standard deviations)** | Distance to the reference pixel with the closest predictor values. Each varying predictor is scaled by its reference standard deviation. Zero means an exact match. |
+
 ### Example of mapping ecological similarity in Sabah, Malaysian Borneo
 
 In this example we arbitrarily choose some protected areas as our reference sites in Sabah. In practice these sites should be chosen based on well known classifications and expert opinion. [Map ecosystem similarity to reference conditions in EOLabs](https://resilience.wwfus.science/) · [Run the model directly](#run-the-model-directly)
@@ -228,46 +235,29 @@ a low score, the signed error for each response tells you which observations
 were above or below expectation. Identifying the ecological cause requires
 local evidence. [Model fitting and validation](scripts/habitat_training.py) · [Distance and raster prediction](scripts/habitat_condition.py)
 
-### Where the reference environments support a prediction
+### How predictor distance is calculated
 
-The companion environmental applicability map asks whether the reference sites
-provided examples of a pixel's combination of environmental conditions. A site
-can have well-represented climate and soils while its vegetation differs from
-what the model expects there.
+The model compares each assessment pixel with the reference sample used for the
+similarity score. If landform is selected, only reference pixels of the same
+landform are eligible. For each candidate, it divides each varying continuous
+predictor difference by its area-weighted reference standard deviation and takes
+the root mean square. The smallest distance is the mapped value. This comparison
+in predictor space adapts the area-of-applicability approach of Meyer and Pebesma.
+[Meyer & Pebesma (2021), *Predicting into unknown space? Estimating the area of applicability of spatial prediction models*](https://besjournals.onlinelibrary.wiley.com/doi/10.1111/2041-210X.13650)
 
-The model uses the reference sample behind the combined similarity score,
-keeping measured values for every retained predictor. It finds the nearest
-reference environment within the same landform when a landform was selected.
-Distance is the root mean square difference across varying continuous
-predictors, each divided by its represented-area-weighted reference standard
-deviation. To calibrate the map, every held-out reference pixel is compared
-with reference pixels in the other spatial folds, using their scales. The
-cutoff is the area-weighted 95th percentile of the finite held-out distances.
-The full reference sample supplies the lookup for mapping. This adapts the
-predictor-space comparison of [Meyer and Pebesma (2021)](https://doi.org/10.1111/2041-210X.13650).
+The Python runner writes one Float32 band to `result.environmental_distance`
+(`environmental_distance.tif`). The CLI prefixes the filename with the analysis
+name. Zero is an exact match. NoData (−9999) marks reference pixels, areas
+outside the assessment, missing predictors, or a lack of comparable reference
+data. An unseen landform or a change in a predictor that was constant across
+reference sites also gives NoData. You can threshold the continuous distance
+in your mapping tool if you need a mask.
 
-`environmental_applicability.tif` has two Float32 bands, accessible from the
-Python runner as `result.environmental_applicability`. The CLI prefixes this
-filename with the analysis name.
-
-| Band | Values |
-| --- | --- |
-| 1 · Environmental applicability | **1** within the cutoff, **0** outside support, **2** unknown. A new landform or a change to a predictor constant during training is outside support. Missing inputs give unknown support. |
-| 2 · Nearest reference environmental distance | Zero is an exact match. Larger distances indicate more dissimilar measured environments. NoData means a distance could not be measured. The dataset tag `distance_cutoff_95` records the cutoff. |
-
-Both bands use −9999 for NoData outside the assessment and on reference
-pixels. Applicability needs only environmental inputs at the assessment pixel.
-If no held-out distance could be measured, comparable pixels have unknown
-support and retain their measured distance. Older compact fits without
-environmental calibration produce unknown support when reapplied.
-
-The 95th percentile describes environmental coverage. For evidence about
-accuracy, the calibration also reports area-weighted mean absolute prediction
-error for each vegetation response, in its original units, by quarter of
-held-out distance. See `result.fitted.environmental_applicability.validation`
-or the `environmental_applicability.validation` entry in the CLI inference
-metadata. The CLI similarity PNG hatches cells where a majority of scored
-source pixels fall outside environmental support.
+For validation, each held-out reference pixel is compared with reference pixels
+in the other spatial folds, using their scales. The calibration reports
+area-weighted mean absolute prediction error for each vegetation response by
+quarter of held-out distance. See `result.fitted.environmental_applicability.validation`
+or `environmental_distance.validation` in the CLI inference metadata.
 
 ### Google Earth Engine datasets
 
@@ -379,7 +369,7 @@ AOI in that CRS, the fitting settings and a new output directory. If a predictor
 is categorical, pass its name as `categorical_predictor_name`. Omit that argument
 for continuous-only models. An optional assessment mask
 limits which pixels get predictions. The result includes paths to the
-similarity, environmental applicability, expected-response, raw-deviation, standardized-deviation and status
+similarity score, predictor distance, expected-response, raw-deviation, standardized-deviation and status
 GeoTIFFs. [Parameters and return values](scripts/prepared_runner.py) · [Runnable examples](tests/test_prepared_runner.py)
 
 Pass `allow_local_validation=True` when the reference sites may support fewer than the configured number of regional holdouts. For separated sites the runner tries fewer groups of whole regional blocks. It can also hold out smaller square patches within the reference area. The fitted block summary records the groups used. For smaller patches, `result.fitted.prepared_data.local_validation_block_pixels` gives the width in raster cells. These checks measure predictive accuracy within the sampled sites.
@@ -784,7 +774,7 @@ Outputs under `outputs/reference_condition_inference/<analysis_name>` include:
 - `<analysis_name>_standardized_deviation.tif`
 - `<analysis_name>_reference_departure_percentile.tif`
 - `<analysis_name>_inference_status.tif`
-- `<analysis_name>_environmental_applicability.tif`
+- `<analysis_name>_environmental_distance.tif`
 - `<analysis_name>_mean_absolute_standardized_deviation.png`
 - `<analysis_name>_reference_similarity.png`
 - `<analysis_name>_inference_report.md`

@@ -922,11 +922,10 @@ def fit_environmental_applicability(
             distances[held_out] = lookup.distances(predictors[held_out])
 
     comparable = np.isfinite(distances)
-    cutoff = None
     summaries = []
     if comparable.any():
-        q1, q2, q3, cutoff = weighted_quantiles(
-            distances[comparable], area[comparable], [.25, .5, .75, .95],
+        q1, q2, q3 = weighted_quantiles(
+            distances[comparable], area[comparable], [.25, .5, .75],
         ).tolist()
         quarters = np.searchsorted([q1, q2, q3], distances)
         absolute_errors = np.abs(response_errors.to_numpy(dtype=np.float64))
@@ -943,7 +942,7 @@ def fit_environmental_applicability(
     reference = None
     if complete.any():
         reference = ReferenceEnvironments.fit(predictors[complete], area[complete], has_landform)
-    return EnvironmentalApplicability(reference, cutoff, {
+    return EnvironmentalApplicability(reference, {
         "joint_reference_pixels": len(predictors),
         "complete_environment_pixels": int(complete.sum()),
         "comparable_holdout_pixels": int(comparable.sum()),

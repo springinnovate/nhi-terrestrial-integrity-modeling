@@ -96,9 +96,9 @@ class HabitatConditionMaps(NamedTuple):
     inference_status: Path
 
     @property
-    def environmental_applicability(self) -> Path:
-        """Path to the class and nearest-reference distance GeoTIFF."""
-        return self.reference_similarity.with_name("environmental_applicability.tif")
+    def environmental_distance(self) -> Path:
+        """Path to the nearest-reference predictor distance GeoTIFF."""
+        return self.reference_similarity.with_name("environmental_distance.tif")
 
 
 @dataclass(frozen=True)
@@ -131,9 +131,9 @@ class HabitatConditionRun:
     inference_status: Path
 
     @property
-    def environmental_applicability(self) -> Path:
-        """Path to the class and nearest-reference distance GeoTIFF."""
-        return self.reference_similarity.with_name("environmental_applicability.tif")
+    def environmental_distance(self) -> Path:
+        """Path to the nearest-reference predictor distance GeoTIFF."""
+        return self.reference_similarity.with_name("environmental_distance.tif")
 
 
 def run_habitat_condition(
@@ -380,12 +380,12 @@ def _write_calibrated_maps(
     with ExitStack() as outputs:
         writers = []
         for path, descriptions, is_status in (
-            (result.reference_similarity, ("Reference similarity",), False),
+            (result.reference_similarity, ("Reference similarity score",), False),
             (result.expected_reference, response_names, False),
             (result.observed_minus_expected, response_names, False),
             (result.standardized_deviation, response_names, False),
             (result.inference_status, ("Prediction status", "Missing predictor count"), True),
-            (result.environmental_applicability, BAND_NAMES, False),
+            (result.environmental_distance, BAND_NAMES, False),
         ):
             destination = outputs.enter_context(rasterio.open(
                 path, "w", driver="GTiff", width=width, height=height,
@@ -399,9 +399,11 @@ def _write_calibrated_maps(
             destination.descriptions = descriptions
             writers.append(destination)
         similarity, expected, departure, standardized, status, applicability = writers
-        applicability.update_tags(**raster_tags(calibration.environmental_applicability))
+        applicability.update_tags(**raster_tags())
         similarity.update_tags(
-            interpretation="1 - reference departure percentile; higher is more reference-like",
+            interpretation="How closely observed vegetation matches the model's expectation "
+                           "for the pixel's conditions. Scores range from 0 to 1. "
+                           "Higher means a closer match (1 - reference departure percentile).",
             reference_pixels="nodata", value_minimum="0", value_maximum="1",
         )
         status.update_tags(
@@ -453,7 +455,7 @@ def _write_calibrated_maps(
                 departure.write(prediction.observed_minus_expected, window=destination_window)
                 standardized.write(prediction.standardized_deviation, window=destination_window)
                 status.write(prediction.inference_status, window=destination_window)
-                applicability.write(prediction.environmental_applicability, window=destination_window)
+                applicability.write(prediction.environmental_distance, window=destination_window)
             if progress is not None:
                 progress(phase, completed, total)
     return result
