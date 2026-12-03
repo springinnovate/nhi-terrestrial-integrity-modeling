@@ -145,6 +145,7 @@ def run_habitat_condition(
     configuration: IntegrityConfiguration,
     *,
     categorical_predictor_name: str | None = None,
+    predictor_distance_weights: dict[str, float] | None = None,
     samples_per_class_per_block: int,
     random_seed: int,
     tile_size_pixels: int,
@@ -178,6 +179,8 @@ def run_habitat_condition(
         configuration: Valid model-preset fitting settings, including sampling-block
             width and the maximum predictor missing fraction used for prediction.
         categorical_predictor_name: Name of the categorical predictor, or None to fit continuous predictors alone.
+        predictor_distance_weights: Positive finite distance multipliers for named continuous
+            predictors after standardization. Omitted weights default to one.
         samples_per_class_per_block: Positive reference/background sampling cap.
         random_seed: Seed for the existing deterministic pixel selector.
         tile_size_pixels: Positive virtual sampling tile width; preserve the CLI's
@@ -238,7 +241,7 @@ def run_habitat_condition(
         )
         fitted = fit_habitat_condition(
             samples, configuration, predictor_names=predictor_names,
-            categorical_predictor_name=categorical_predictor_name,
+            categorical_predictor_name=categorical_predictor_name, predictor_distance_weights=predictor_distance_weights,
             response_names=response_names, covariance_shrinkage=covariance_shrinkage,
             progress=progress,
             local_validation_pixel_size_meters=(

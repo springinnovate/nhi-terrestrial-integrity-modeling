@@ -20,13 +20,25 @@ class ReferenceEnvironments:
     has_landform: bool
     center: np.ndarray
     scale: np.ndarray
+    variable_weights: np.ndarray
     trees: dict[float, KDTree | None]
 
     @classmethod
     def fit(
         cls, predictors: np.ndarray, weights: np.ndarray, has_landform: bool,
+        predictor_weights: np.ndarray | None = None,
     ) -> ReferenceEnvironments:
-        """Fit on complete reference rows. The optional categorical column comes last."""
+        """Index standardized continuous coordinates multiplied by their distance weights.
+
+        Args:
+            predictors: Complete reference rows, with the optional category last.
+            weights: Reference area represented by each row.
+            has_landform: Whether the last column defines exact-match groups.
+            predictor_weights: Positive multipliers in continuous column order, default one.
+
+        Returns:
+            The lookup used to measure distance from new pixels to these references.
+        """
         continuous = predictors[:, :-1] if has_landform else predictors
         landforms = predictors[:, -1] if has_landform else np.zeros(len(predictors))
         center = np.average(continuous, axis=0, weights=weights)
@@ -37,12 +49,13 @@ class ReferenceEnvironments:
         scale[varies] = np.sqrt(np.average(
             (continuous[:, varies] - center[varies]) ** 2, axis=0, weights=weights,
         ))
-        scaled = (continuous[:, varies] - center[varies]) / scale[varies]
+        variable_weights = np.ones(varies.sum()) if predictor_weights is None else predictor_weights[varies]
+        scaled = (continuous[:, varies] - center[varies]) / scale[varies] * variable_weights
         trees = {
             group: KDTree(scaled[landforms == group]) if varies.any() else None
             for group in np.unique(landforms)
         }
-        return cls(has_landform, center, scale, trees)
+        return cls(has_landform, center, scale, variable_weights, trees)
 
     def distances(self, predictors: np.ndarray) -> np.ndarray:
         """Return RMS standardized distance, infinity for novel environments, NaN for missing inputs."""
@@ -60,7 +73,7 @@ class ReferenceEnvironments:
                     distances[rows] = 0.0
                 else:
                     scaled = (continuous[rows][:, varies] - self.center[varies]) / self.scale[varies]
-                    distances[rows] = tree.query(scaled, k=1)[0][:, 0] / np.sqrt(varies.sum())
+                    distances[rows] = tree.query(scaled * self.variable_weights, k=1)[0][:, 0] / np.sqrt(varies.sum())
         return distances
 
 
@@ -77,7 +90,7 @@ def raster_tags() -> dict[str, str]:
     return {
         "band_1_description": "Distance to the reference pixel with the closest predictor "
                               "values. Each varying predictor is scaled by its reference "
-                              "standard deviation. Zero means an exact match.",
+                              "standard deviation and multiplied by its distance weight. Zero means an exact match.",
         "distance_units": "RMS standardized continuous predictor difference",
         "reference_pixels": "nodata",
     }
