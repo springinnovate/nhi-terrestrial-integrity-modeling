@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from scripts import habitat_condition
+from scripts.estimator_settings import EstimatorSettings
 
 
 class HabitatConditionTests(unittest.TestCase):
@@ -361,6 +362,57 @@ class RasterPredictionTests(unittest.TestCase):
         # Partial learned different knots/categories. Other_fill has the same
         # fitted transformer as first and third but imputes a different category.
         self.assertEqual(3, transform.call_count)
+
+    def test_repeated_spline_values_match_the_full_design_and_predictions(self) -> None:
+        """Preserve each fit's exact spline columns, category and regression order."""
+        x = np.arange(120, dtype=np.float64)
+        training = pd.DataFrame({
+            "x": np.floor(x / 5), "y": np.sin(x / 17), "class": x % 3,
+            "response": x + np.cos(x), "area_weight_m2": x + 1,
+        })
+        training.loc[:44, "x"] = 0.  # Repeated quantile knots.
+        rows = np.arange(8192)
+        values = pd.DataFrame({
+            "class": np.where(rows % 17, rows % 4, np.nan),
+            "y": np.linspace(-0.9, 0.9, len(rows)),
+            "x": np.where(rows % 11, rows % 24, np.nan),
+        })
+        values.loc[[3, 7], "x"] = [-2., 29.]
+        values.loc[23, "y"] = np.nan
+        models = tuple(
+            habitat_condition.fit_response_model(
+                training.iloc[start:], "response", ("x", "y"), "class",
+                {"x": 5.5 + start, "y": 0.5, "class": 1.},
+                spline_knot_count=6, ridge_alpha=1.,
+                estimator_settings=EstimatorSettings(family=family),
+            )
+            for start, family in ((0, "ridge"), (10, "lasso"))
+        )
+        grouped = habitat_condition.RasterResponseModels(models)
+        for offset, model in enumerate(models):
+            expected = habitat_condition._transform_predictors(model, values)
+            regressor = model["regressor"]
+            predictions = regressor.predict(expected)
+            transformer = model["preprocessor"]
+            with (
+                patch.object(regressor, "predict", wraps=regressor.predict) as predict,
+                patch.object(transformer, "transform", wraps=transformer.transform) as transform,
+            ):
+                actual = dict(grouped.predict_responses(values))
+            # Only the two extrapolated rows need the full column transformer.
+            self.assertEqual(sum(len(call.args[0]) for call in transform.call_args_list), 2)
+            design = predict.call_args.args[0]
+            self.assertEqual(design.strides, expected.strides)
+            np.testing.assert_array_equal(design, expected)
+            np.testing.assert_array_equal(actual[offset], predictions)
+
+        # A later window must not inherit raw values from the previous one.
+        extrapolated = values.assign(x=100.)
+        actual = dict(grouped.predict_responses(extrapolated))
+        for offset, model in enumerate(models):
+            np.testing.assert_array_equal(
+                actual[offset], habitat_condition.predict_expected_response(model, extrapolated),
+            )
 
     def test_rejects_nonfinite_model_predictions(self) -> None:
         """Report the affected response when a fitted estimator returns NaN."""

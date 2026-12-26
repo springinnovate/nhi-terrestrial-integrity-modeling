@@ -294,6 +294,97 @@ def _transform_predictors(
     return fitted_model["preprocessor"].transform(imputed_predictor_table)
 
 
+def _index_spline_values(values: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """Index a repeated raw predictor for reuse across fits in one window.
+
+    Args:
+        values: One continuous predictor in pixel order, before imputation.
+
+    Returns:
+        Distinct values and their row indices, or the original values and
+        None when the column has too few repeats to benefit from indexing.
+    """
+    # Sample before sorting a whole band. Keep an index only when it
+    # eliminates at least half the evaluations for this column.
+    if np.unique(values[:1024]).size < 768:
+        distinct, indices = np.unique(values, return_inverse=True)
+        if len(distinct) <= len(values) // 2:
+            return distinct, indices
+    return values, None
+
+
+def _raster_design(
+    model: FittedResponseModel, table: pd.DataFrame,
+    columns: dict[str, tuple[np.ndarray, np.ndarray | None]],
+) -> np.ndarray:
+    """Evaluate fitted splines once per repeated value in a large raster window.
+
+    Args:
+        model: Response group representative with its own knots and imputation.
+        table: Usable pixels in prediction order.
+        columns: Raw values and row indices shared only within this window.
+            Populated on first use, before any fit-specific imputation.
+
+    Returns:
+        The same dense design as the fitted column transformer. Keep the
+        ordinary transform for layouts where a different memory order could
+        change floating-point reductions in the regressor.
+    """
+    names = model["continuous_predictor_names"]
+    category = model["categorical_predictor_name"]
+    if (
+        len(table) < 4096 or category is None or not names
+        or not isinstance(model["regressor"], (Ridge, Lasso))
+        or not all(dtype == np.float64 for dtype in table.dtypes)
+    ):
+        return _transform_predictors(model, table)
+    transformers = model["preprocessor"].named_transformers_
+    splines = transformers["continuous_splines"]
+    encoder = transformers["landform_categories"]
+    if len(encoder.categories_[0]) < 2:
+        return _transform_predictors(model, table)
+
+    # Extrapolation needs the full transformer. Sample the window before
+    # indexing it so a heavily extrapolated fit can skip that cost.
+    probe = table.iloc[::len(table) // 256]
+    beyond = np.zeros(len(probe), dtype=bool)
+    for name, spline in zip(names, splines.bsplines_, strict=True):
+        sample = probe[name].to_numpy()
+        beyond |= (sample < spline.t[spline.k]) | (sample > spline.t[-spline.k - 1])
+    if np.count_nonzero(beyond) > len(probe) // 3:
+        return _transform_predictors(model, table)
+
+    for name in names:
+        if name not in columns:
+            columns[name] = _index_spline_values(table[name].to_numpy())
+    if all(columns[name][1] is None for name in names):
+        return _transform_predictors(model, table)
+
+    # Multiple one-hot columns make the combined float64 design C-contiguous.
+    # Keep the full matrix and the original per-response predict calls.
+    fills = model["imputation_values"]
+    categories = encoder.transform(table[[category]].fillna(fills))
+    width = splines.n_features_out_ // len(names)
+    design = np.empty((len(table), splines.n_features_out_ + categories.shape[1]))
+    design[:, splines.n_features_out_:] = categories
+    outside = np.zeros(len(table), dtype=bool)
+    for i, (name, spline) in enumerate(zip(names, splines.bsplines_, strict=True)):
+        values, indices = columns[name]
+        filled = np.where(np.isnan(values), fills.get(name, np.nan), values)
+        # The fitted transformer omits the final basis column (include_bias=False).
+        # Let it handle linear extrapolation itself for any out-of-knot rows.
+        basis = spline(filled, extrapolate=False)[:, :-1]
+        block = design[:, i * width:(i + 1) * width]
+        block[:] = basis if indices is None else basis[indices]
+        outside |= np.isnan(block[:, 0])
+    # Avoid holding a second full design when many pixels need extrapolation.
+    outside_rows = np.flatnonzero(outside)
+    for start in range(0, len(outside_rows), 4096):
+        rows = outside_rows[start:start + 4096]
+        design[rows] = _transform_predictors(model, table.iloc[rows])
+    return design
+
+
 class RasterResponseModels:
     """Fitted responses grouped for repeated prediction over raster windows.
 
@@ -332,7 +423,7 @@ class RasterResponseModels:
         self._groups = tuple(tuple(offsets) for offsets in groups.values())
 
     def predict_responses(self, predictor_table: pd.DataFrame) -> Iterator[tuple[int, np.ndarray]]:
-        """Yield each band's offset and predictions using one dense matrix at a time.
+        """Predict each band in order within its group of identical transformations.
 
         Args:
             predictor_table: Usable cells from one raster window.
@@ -340,8 +431,9 @@ class RasterResponseModels:
         Yields:
             Original response offset and unrounded predictions in input row order.
         """
+        columns: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
         for offsets in self._groups:
-            design_matrix = _transform_predictors(self._models[offsets[0]], predictor_table)
+            design_matrix = _raster_design(self._models[offsets[0]], predictor_table, columns)
             for offset in offsets:
                 predictions = self._models[offset]["regressor"].predict(design_matrix)
                 yield offset, np.asarray(predictions)
