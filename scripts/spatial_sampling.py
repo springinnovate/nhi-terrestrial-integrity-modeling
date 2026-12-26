@@ -66,7 +66,8 @@ def retain_tile_candidates(
     Each block/reference-class group has one sampling cap across tile boundaries.
     Random priorities are generated for the complete tile before selecting eligible
     positions. A pixel's priority depends on the tile identity, row-major position
-    and seed, independently of which other positions are eligible.
+    and seed, independently of which other positions are eligible. Equal block
+    and class keys retain their input order for priority selection.
 
     Args:
         strata: Population counts and retained candidates from previous tiles;
@@ -106,45 +107,25 @@ def retain_tile_candidates(
     all_tile_priorities = tile_random_generator.random(tile_pixel_count)
     eligible_priorities = all_tile_priorities[eligible_pixel_indices]
 
-    stratum_records = np.empty(
-        len(eligible_pixel_indices),
-        dtype=[
-            ("block_column", np.int64),
-            ("block_row", np.int64),
-            ("reference_class", np.uint8),
-        ],
+    # lexsort is stable and uses its last key first. Preserve column, row,
+    # class order and the original pixel order within each stratum.
+    order = np.lexsort((reference_site_classes, sampling_block_rows, sampling_block_columns))
+    columns = sampling_block_columns[order]
+    rows = sampling_block_rows[order]
+    classes = reference_site_classes[order]
+    changes = (
+        (columns[1:] != columns[:-1])
+        | (rows[1:] != rows[:-1])
+        | (classes[1:] != classes[:-1])
     )
-    stratum_records["block_column"] = sampling_block_columns
-    stratum_records["block_row"] = sampling_block_rows
-    stratum_records["reference_class"] = reference_site_classes
-    unique_strata, stratum_offsets = np.unique(
-        stratum_records,
-        return_inverse=True,
-    )
-    positions_sorted_by_stratum = np.argsort(
-        stratum_offsets,
-        kind="stable",
-    )
-    pixels_per_tile_stratum = np.bincount(
-        stratum_offsets,
-        minlength=len(unique_strata),
-    )
-    stratum_start_offset = 0
-    for stratum_offset, unique_stratum in enumerate(unique_strata):
-        available_in_tile = int(
-            pixels_per_tile_stratum[stratum_offset]
-        )
-        positions_in_stratum = positions_sorted_by_stratum[
-            stratum_start_offset : (
-                stratum_start_offset + available_in_tile
-            )
-        ]
-        stratum_start_offset += available_in_tile
+    start = 0
+    for stop in np.append(np.flatnonzero(changes) + 1, len(order)):
+        positions_in_stratum = order[start:stop]
+        available_in_tile = len(positions_in_stratum)
         stratum_key = (
-            int(unique_stratum["block_column"]),
-            int(unique_stratum["block_row"]),
-            int(unique_stratum["reference_class"]),
+            int(columns[start]), int(rows[start]), int(classes[start]),
         )
+        start = stop
         stratum_state = strata.setdefault(stratum_key, SamplingStratumState())
         stratum_state.available_pixel_count += available_in_tile
         retained_from_tile = min(
