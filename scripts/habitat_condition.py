@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
 import pandas as pd
+from scipy import linalg
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Lasso, Ridge
@@ -125,6 +126,71 @@ def fit_response_model(
     return model
 
 
+@dataclass(frozen=True)
+class _WeightedRidgeDesign:
+    """Centered predictors and their penalized cross-product for identical training rows.
+
+    Attributes:
+        means: Weighted column means for recovering each model's intercept.
+        root_weights: Square roots of the normalized observation weights.
+        weighted: Centered and weighted training predictors.
+        product: Weighted predictor cross-product with the Ridge penalty applied.
+    """
+
+    means: np.ndarray
+    root_weights: np.ndarray
+    weighted: np.ndarray
+    product: np.ndarray
+
+    @classmethod
+    def prepare(cls, design: np.ndarray, weights: np.ndarray, alpha: float) -> _WeightedRidgeDesign:
+        """Prepare the dense Ridge system shared within one response group.
+
+        Args:
+            design: Dense float64 predictor matrix.
+            weights: Positive area weights in training order.
+            alpha: Common positive Ridge penalty.
+
+        Returns:
+            Predictors and the linear system used for the individual solves.
+        """
+        means = np.average(design, axis=0, weights=weights)
+        root_weights = np.sqrt(weights)
+        weighted = (design - means) * root_weights[:, None]
+        product = weighted.T @ weighted
+        product.flat[::len(means) + 1] += alpha
+        return cls(means, root_weights, weighted, product)
+
+    def fit_response(self, values: np.ndarray, weights: np.ndarray, alpha: float) -> Ridge:
+        """Solve one weighted response with the same operations as dense Ridge.
+
+        Args:
+            values: Single response in training row order.
+            weights: Normalized observation weights used to prepare this system.
+            alpha: Penalty already included in the shared cross-product.
+
+        Returns:
+            An independent fitted estimator for the response.
+
+        Raises:
+            np.linalg.LinAlgError: If the system needs the ordinary Ridge fallback.
+        """
+        mean = np.average(values, axis=0, weights=weights)
+        target = (values - mean) * self.root_weights
+        # A matrix of several right-hand sides changes floating-point reductions.
+        rhs = self.weighted.T @ target[:, None]
+        coefficients = linalg.solve(
+            self.product.copy(), rhs, assume_a="pos", overwrite_a=True,
+        ).ravel()
+        estimator = Ridge(alpha=alpha)
+        estimator.n_features_in_ = len(self.means)
+        estimator.n_iter_ = None
+        estimator.solver_ = "cholesky"
+        estimator.coef_ = coefficients
+        estimator.intercept_ = mean - self.means @ coefficients
+        return estimator
+
+
 def fit_responses_on_shared_rows(
     training_table: pd.DataFrame,
     response_names: tuple[str, ...],
@@ -138,6 +204,10 @@ def fit_responses_on_shared_rows(
     estimator_settings: EstimatorSettings = EstimatorSettings(),
 ) -> Iterator[tuple[str, FittedResponseModel, np.ndarray | None]]:
     """Fit independent weighted regressions sharing one training and validation design.
+
+    Responses with identical training rows can reuse the weighted predictor
+    cross-product for dense Ridge. Keep separate solves and use the ordinary
+    estimator for single responses, wide designs and singular systems.
 
     Args:
         training_table: Identical ordered reference rows, including positive
@@ -196,16 +266,28 @@ def fit_responses_on_shared_rows(
     represented_areas = training_table["area_weight_m2"].to_numpy(dtype=np.float64)
     fitting_weights = represented_areas * len(training_table) / represented_areas.sum()
     validation_design = None
+    shared_ridge = None
+    if (
+        estimator_settings.family == "ridge" and len(response_names) > 1
+        and design_matrix.dtype == np.float64 and design_matrix.shape[0] >= design_matrix.shape[1]
+        and np.isfinite(ridge_alpha) and ridge_alpha > 0
+    ):
+        shared_ridge = _WeightedRidgeDesign.prepare(design_matrix, fitting_weights, ridge_alpha)
     for index, response_name in enumerate(response_names):
-        regressor = _make_regressor(estimator_settings, ridge_alpha)
-        regressor.fit(
-            design_matrix,
-            training_table[response_name].to_numpy(dtype=np.float64),
-            sample_weight=fitting_weights,
-        )
+        values = training_table[response_name].to_numpy(dtype=np.float64)
+        if shared_ridge is not None:
+            try:
+                regressor = shared_ridge.fit_response(values, fitting_weights, ridge_alpha)
+            except np.linalg.LinAlgError:
+                # Let Ridge select its own fallback for this and subsequent responses.
+                shared_ridge = None
+        if shared_ridge is None:
+            regressor = _make_regressor(estimator_settings, ridge_alpha)
+            regressor.fit(design_matrix, values, sample_weight=fitting_weights)
         if index + 1 == len(response_names):
             # A singleton needs no training matrix while scoring held-out rows.
             del design_matrix
+            del shared_ridge
         model: FittedResponseModel = {
             "family": estimator_settings.family,
             "continuous_predictor_names": continuous_predictor_names,
