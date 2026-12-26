@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 import math
@@ -14,8 +14,9 @@ from rasterio.features import geometry_mask
 from rasterio.transform import xy
 from rasterio.windows import Window, transform as window_transform
 from shapely.affinity import affine_transform
-from shapely.geometry import MultiPolygon, Polygon, box, mapping
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, box, mapping
 from shapely.geometry.base import BaseGeometry
+from shapely.prepared import prep
 
 from .prepared_rasters import PreparedRasterReader
 from . import spatial_sampling
@@ -37,13 +38,29 @@ class _SamplingWindow:
     read_window: Window
 
 
+def _polygon_parts(geometry: BaseGeometry) -> Iterator[Polygon]:
+    """Exclude isolated lines and points left by clipping a multipart AOI.
+
+    Args:
+        geometry: Intersection of the sampling area and the raster extent.
+
+    Yields:
+        Each polygon with its interior rings intact.
+    """
+    if isinstance(geometry, Polygon):
+        yield geometry
+    elif isinstance(geometry, (MultiPolygon, GeometryCollection)):
+        for part in geometry.geoms:
+            yield from _polygon_parts(part)
+
+
 def _sampling_windows(
     reader: PreparedRasterReader,
     pixel_aoi: BaseGeometry,
     tile_size: int,
     tile_origin: tuple[float, float],
 ) -> list[_SamplingWindow]:
-    """Locate AOI-intersecting sampling tiles without creating cache files.
+    """Locate sampling tiles with positive-area overlap with the clipped AOI.
 
     Args:
         reader: Open, admitted raster grid.
@@ -57,6 +74,15 @@ def _sampling_windows(
         their own pixel axes without shifting or resampling the data.
     """
 
+    # A line left by clipping can cross a tile interior without covering area.
+    # Only polygon interiors count, even when the full tile extends off-grid.
+    coverage = (
+        pixel_aoi if isinstance(pixel_aoi, (Polygon, MultiPolygon))
+        else MultiPolygon(list(_polygon_parts(pixel_aoi)))
+    )
+    if coverage.is_empty:
+        return []
+    prepared = prep(coverage)
     grid = reader.transform
     column_offset, row_offset = np.floor(np.linalg.solve(
         [[grid.a, grid.b], [grid.d, grid.e]],
@@ -81,7 +107,7 @@ def _sampling_windows(
                 tile.col_off, tile.row_off,
                 tile.col_off + tile.width, tile.row_off + tile.height,
             )
-            if pixel_aoi.intersection(footprint).area > 0:
+            if prepared.intersects(footprint) and not prepared.touches(footprint):
                 windows.append(_SamplingWindow(
                     f"x{column:+07d}_y{-row - 1:+07d}", tile,
                     tile.intersection(source_window),
