@@ -87,7 +87,8 @@ class PreparedRunnerTests(unittest.TestCase):
         """
         path = self.directory / filename
         with rasterio.open(
-            path, "w", driver="GTiff", count=len(values), width=24, height=24,
+            path, "w", driver="GTiff", count=len(values),
+            width=values.shape[2], height=values.shape[1],
             dtype="float64", crs="EPSG:6933", transform=self.grid, nodata=-9999,
         ) as destination:
             destination.write(values)
@@ -630,6 +631,64 @@ class PreparedRunnerTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "workers"):
                 self.run_model("invalid", prediction_workers=invalid)
             self.assertFalse((self.directory / "invalid").exists())
+
+    def test_two_cpu_forest_fits_predict_in_serial_tree_order(self) -> None:
+        """Build trees concurrently and retain exact holdouts, tree order and maps."""
+        from sklearn.ensemble import RandomForestRegressor
+
+        self.configuration = replace(self.configuration, family="random_forest")
+        jobs = []
+        fit = RandomForestRegressor.fit
+
+        def record_fit(
+            forest: RandomForestRegressor, design: np.ndarray, response: np.ndarray,
+            *, sample_weight: np.ndarray,
+        ) -> RandomForestRegressor:
+            """Record the fit budget before the model switches to prediction.
+
+            Args:
+                forest: Regressor constructed for this fold or final fit.
+                design: Transformed predictor rows.
+                response: Observed values for those rows.
+                sample_weight: Corresponding normalized area weights.
+
+            Returns:
+                The normally fitted forest.
+            """
+            jobs.append(forest.n_jobs)
+            return fit(forest, design, response, sample_weight=sample_weight)
+
+        with patch.object(RandomForestRegressor, "fit", record_fit):
+            self.run_model("small", prediction_workers=2)
+        self.assertEqual(jobs, [1] * (len(self.responses) * (self.configuration.fold_count + 1)))
+        jobs.clear()
+
+        rows, columns = np.indices((40, 40))
+        temperature = rows * 0.3 + columns * 0.07
+        path = self.write_raster("forest.tif", np.stack((
+            temperature, np.sin(temperature) + columns * 0.1, rows < 30, columns % 3,
+        )))
+        self.aoi = box(*self.grid * (0, 40), *self.grid * (40, 0))
+        self.predictors = (RasterBand("category", path, 4), RasterBand("temperature", path))
+        self.responses = (RasterBand("canopy", path, 2),)
+        self.reference_band = RasterBand("reference", path, 3)
+        serial = self.run_model("serial")
+        with patch.object(RandomForestRegressor, "fit", record_fit):
+            parallel = self.run_model("parallel", prediction_workers=2)
+        self.assertEqual(jobs, [2] * (self.configuration.fold_count + 1))
+        self.assert_same_maps(serial, parallel)
+        first = serial.fitted.responses["canopy"]
+        second = parallel.fitted.responses["canopy"]
+        np.testing.assert_array_equal(first.out_of_fold_expected, second.out_of_fold_expected)
+        expected = first.model["regressor"]
+        actual = second.model["regressor"]
+        self.assertEqual(actual.n_jobs, 1)
+        np.testing.assert_array_equal(expected.feature_importances_, actual.feature_importances_)
+        for left, right in zip(expected.estimators_, actual.estimators_, strict=True):
+            self.assertEqual(left.random_state, right.random_state)
+            np.testing.assert_array_equal(left.tree_.feature, right.tree_.feature)
+            np.testing.assert_array_equal(left.tree_.threshold, right.tree_.threshold)
+            np.testing.assert_array_equal(left.tree_.value, right.tree_.value)
 
     def test_parallel_window_failure_joins_work_before_cleanup(self) -> None:
         """Force two active windows while cancelling the writer or failing the first worker."""

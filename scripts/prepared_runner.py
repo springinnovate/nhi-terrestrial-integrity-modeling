@@ -201,8 +201,10 @@ def run_habitat_condition(
             job capacity for parallel lossless TIFF compression. This setting
             applies to all six output writers.
         prediction_workers: Use 1 (default) for serial calculation or 2 for a
-            job with two CPUs and one inner BLAS thread. The calling thread
-            reads inputs, writes rasters and reports progress in window order.
+            job with two CPUs and one inner BLAS thread. Larger random forests
+            can use both CPUs to build trees before window prediction starts.
+            The calling thread reads inputs, writes rasters and reports progress
+            in window order.
         allow_local_validation: When the requested regional folds lack support,
             allow fewer whole regional holdouts for separated sites or smaller
             raster patches. The fitted block summary records the actual folds.
@@ -244,6 +246,7 @@ def run_habitat_condition(
             categorical_predictor_name=categorical_predictor_name, predictor_distance_weights=predictor_distance_weights,
             response_names=response_names, covariance_shrinkage=covariance_shrinkage,
             progress=progress,
+            parallel_forest_fit=prediction_workers == 2,
             local_validation_pixel_size_meters=(
                 max(math.hypot(reader.transform.a, reader.transform.d),
                     math.hypot(reader.transform.b, reader.transform.e))
