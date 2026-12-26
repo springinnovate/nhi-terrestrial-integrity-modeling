@@ -406,6 +406,12 @@ maps = apply_habitat_condition(
 )
 ```
 
+To change predictor distance weights, call
+`calibration = calibration.with_distance_weights(weights)` before applying the
+fit. Use a dictionary of selected continuous predictor names and positive
+multipliers. Omitted weights return to one. This updates the nearest-reference
+distance map and its validation summaries without refitting the responses.
+
 Pass the original band selections in the same order, including screened-out
 bands. The caller matches the input revisions, reference sites, AOI, grid,
 sampling settings and scientific revision to the fit. It also owns retention
