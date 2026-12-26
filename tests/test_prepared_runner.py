@@ -339,8 +339,13 @@ class PreparedRunnerTests(unittest.TestCase):
             reads.setdefault(phase, {}).setdefault(window, []).append(band)
             return original_read(source, index, window)
 
+        assessment = self.assessment.copy()
+        assessment[1:6, 1:6] = 0
+        assessment[1:4, 1:4] = 1  # Only the polygon hole is selected in this window.
+        assessment[:, 21:] = 0  # Also exclude both partial-width edge windows.
+        mask = RasterBand("assessment", self.write_raster("sparse.tif", assessment[None]))
         with patch.object(prepared_rasters, "_read_band_values", record_read):
-            run = self.run_model("stage-reads", self.assessment_band, progress)
+            run = self.run_model("stage-reads", mask, progress, prediction_workers=2)
 
         self.assertEqual(run.fitted.predictor_names, ("temperature", "category"))
         self.assertEqual(tuple(run.fitted.responses), ("productivity", "canopy"))
@@ -369,8 +374,18 @@ class PreparedRunnerTests(unittest.TestCase):
             self.assertEqual(bands, selected)
         predictions = reads["Predicting raster windows"]
         self.assertTrue(any(window.width < 5 or window.height < 5 for window in predictions))
-        for bands in predictions.values():
-            self.assertEqual(bands, [4, 2, 3, 1, 5, "assessment"])
+        excluded = [window for window, bands in predictions.items() if bands == ["assessment"]]
+        self.assertEqual([(w.row_off, w.col_off) for w in excluded], [(1, 1), (1, 21), (6, 21)])
+        for window, bands in predictions.items():
+            if window not in excluded:
+                self.assertEqual(bands, ["assessment", 4, 2, 3, 1, 5])
+        with rasterio.open(run.inference_status) as status:
+            codes, counts = status.read()
+            area = inside[1:11, 1:23]
+            target = area & (assessment[1:11, 1:23] == 1)
+            np.testing.assert_array_equal(codes == 255, ~area)
+            np.testing.assert_array_equal(codes == 0, area & ~target)
+            np.testing.assert_array_equal(counts == 255, ~target)
 
     def test_wide_stack_writes_distinct_missing_counts_and_masks(self) -> None:
         """Reopen sparse and fully observed pixels in a 257-predictor run."""
@@ -526,7 +541,7 @@ class PreparedRunnerTests(unittest.TestCase):
         self.assert_same_maps(baseline, applied)
 
     def test_reuses_calibration_for_smaller_and_larger_masks(self) -> None:
-        """Apply one screened fit with two target masks and compare to fresh runs."""
+        """Apply one screened fit with smaller, larger and empty masks against fresh runs."""
         screened = self.write_raster("screened.tif", np.stack((
             np.full_like(self.reference, -9999), np.ones_like(self.reference),
         )))
@@ -551,7 +566,7 @@ class PreparedRunnerTests(unittest.TestCase):
         self.assertEqual(calibration.response_names, ("productivity", "canopy"))
         smaller = self.assessment.copy()
         smaller[:, 12:] = 0
-        masks = (smaller, np.ones_like(self.reference))
+        masks = (smaller, np.ones_like(self.reference), np.zeros_like(self.reference))
         valid_scores = []
         for number, values in enumerate(masks):
             mask = RasterBand("assessment", self.write_raster(f"mask-{number}.tif", values[None]))
@@ -570,9 +585,18 @@ class PreparedRunnerTests(unittest.TestCase):
             self.assertEqual(events, [("Predicting raster windows", i, 10) for i in range(11)])
             with rasterio.open(applied.reference_similarity) as src:
                 valid_scores.append(src.read_masks(1) != 0)
+            if not values.any():
+                with rasterio.open(applied.inference_status) as status:
+                    codes, counts = status.read()
+                    area = geometry_mask(
+                        [mapping(self.aoi)], status.shape, status.transform, invert=True,
+                    )
+                    np.testing.assert_array_equal(codes, np.where(area, 0, status.nodata))
+                    np.testing.assert_array_equal(counts, status.nodata)
         self.assertTrue(valid_scores[0].any())
         self.assertTrue((valid_scores[0] <= valid_scores[1]).all())
         self.assertTrue((valid_scores[1] & ~valid_scores[0]).any())
+        self.assertFalse(valid_scores[2].any())
         for predictors, responses in (
             (self.predictors[::-1], self.responses), (self.predictors, self.responses[::-1]),
         ):

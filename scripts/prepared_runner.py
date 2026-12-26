@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 from typing import NamedTuple
 
+import numpy as np
 import rasterio
 from rasterio.features import geometry_mask, geometry_window
 from rasterio.windows import Window, transform as window_transform
@@ -21,7 +22,7 @@ from shapely.geometry import MultiPolygon, Polygon, mapping
 
 from .environmental_applicability import BAND_NAMES, EnvironmentalApplicability, raster_tags
 from .habitat_condition import (
-    FLOAT_NODATA, FittedResponseModel, RasterResponseModels, RasterWindowPrediction,
+    FLOAT_NODATA, STATUS_OUTSIDE_TARGET, FittedResponseModel, RasterResponseModels, RasterWindowPrediction,
     ReferenceDepartureDistribution, inference_status_encoding, predict_raster_window,
 )
 from .habitat_training import FittedHabitatCondition, IntegrityConfiguration, fit_habitat_condition
@@ -329,17 +330,35 @@ def _open_map_inputs(
         raise
 
 
+class _OutputWindow(NamedTuple):
+    """Locate a write in the cropped maps, including status-only windows.
+
+    Attributes:
+        destination: Window in output coordinates.
+        outside_assessment: Area membership when every area pixel is outside
+            assessment. None for ordinary predictions and empty areas.
+    """
+
+    destination: Window
+    outside_assessment: np.ndarray | None = None
+
+
 _WindowCalculation = Callable[[], RasterWindowPrediction]
 
 
 def _predict_windows(
-    windows: Iterator[tuple[Window, _WindowCalculation | None]], workers: int,
-) -> Iterator[tuple[Window, RasterWindowPrediction | None]]:
+    windows: Iterator[tuple[_OutputWindow, _WindowCalculation | None]], workers: int,
+) -> Iterator[tuple[_OutputWindow, RasterWindowPrediction | None]]:
     """Return each result in raster order with at most two numerical jobs in flight.
 
-    Advancing the input iterator performs the reads on the caller's thread.
-    An empty AOI window carries no calculation. Closing the iterator cancels
-    queued futures and joins running calculations before raster cleanup.
+    Args:
+        windows: Inputs read on the caller's thread. An empty area or an
+            empty assessment carries no numerical calculation.
+        workers: One or two numerical workers.
+
+    Yields:
+        Output windows and their predictions, or None when no calculation
+        was needed. Closing the iterator joins workers before raster cleanup.
     """
     if workers == 1:
         for window, calculate in windows:
@@ -366,7 +385,26 @@ def _write_calibrated_maps(
     output_compression_threads: int, prediction_workers: int,
     progress: Callable[[str, int, int], None] | None,
 ) -> HabitatConditionMaps:
-    """Apply one fit in source-aligned windows through the common numerical and TIFF writers."""
+    """Apply a fit in source-aligned windows and write all six maps in order.
+
+    Args:
+        calibration: Fitted responses, preprocessing and reference distributions.
+        reader: Admitted open raster stack and masks.
+        aoi: Projected area defining the output crop and pixel membership.
+        output_directory: New directory owned by the calling runner.
+        window_size_pixels: Maximum side of each prediction window.
+        output_compression_threads: Compression threads for each TIFF writer.
+        prediction_workers: One or two concurrent numerical jobs.
+        progress: Optional callback counting every output window, including
+            empty areas and windows excluded by the assessment mask.
+
+    Returns:
+        Paths to the completed maps.
+
+    Raises:
+        RasterioError: If an input read or output write fails.
+        RuntimeError: If the fitted model returns a nonfinite prediction.
+    """
     result = HabitatConditionMaps(
         reference_similarity=output_directory / "reference_similarity.tif",
         expected_reference=output_directory / "expected_reference.tif",
@@ -423,7 +461,12 @@ def _write_calibrated_maps(
             status_2="predicted", **{f"status_{status_nodata}": "outside AOI"},
         )
 
-        def window_inputs() -> Iterator[tuple[Window, _WindowCalculation | None]]:
+        def window_inputs() -> Iterator[tuple[_OutputWindow, _WindowCalculation | None]]:
+            """Read only the inputs needed by each output window.
+
+            Yields:
+                Output location and optional prediction to execute.
+            """
             for row in range(0, height, window_size_pixels):
                 for column in range(0, width, window_size_pixels):
                     destination_window = Window(
@@ -442,10 +485,15 @@ def _write_calibrated_maps(
                             transform=window_transform(source_window, reader.transform), invert=True,
                         )
                     if not inside.any():
-                        yield destination_window, None
+                        yield _OutputWindow(destination_window), None
                         continue
-                    data = reader.read_window(source_window, band_indices=prediction_band_indices)
-                    yield destination_window, partial(
+                    data = reader.read_window(
+                        source_window, band_indices=prediction_band_indices, prediction_aoi=inside,
+                    )
+                    if data is None:
+                        yield _OutputWindow(destination_window, inside), None
+                        continue
+                    yield _OutputWindow(destination_window), partial(
                         predict_raster_window,
                         data.values[:predictor_count], data.values[predictor_count:],
                         predictor_names=calibration.predictor_names, response_names=response_names,
@@ -458,9 +506,14 @@ def _write_calibrated_maps(
                     )
 
         predictions = outputs.enter_context(closing(_predict_windows(window_inputs(), prediction_workers)))
-        for completed, (destination_window, prediction) in enumerate(predictions, start=1):
+        for completed, (output, prediction) in enumerate(predictions, start=1):
+            destination_window = output.destination
             # Empty AOI windows keep the declared NoData values in all rasters.
-            if prediction is not None:
+            if output.outside_assessment is not None:
+                codes = np.full(output.outside_assessment.shape, status_nodata, dtype=status_dtype)
+                codes[output.outside_assessment] = STATUS_OUTSIDE_TARGET
+                status.write(codes, 1, window=destination_window)
+            elif prediction is not None:
                 scores = prediction.departure_percentile.copy()
                 defined = scores != FLOAT_NODATA
                 scores[defined] = 1.0 - scores[defined]

@@ -139,7 +139,19 @@ class PreparedRasterTests(unittest.TestCase):
                 with open_prepared_rasters(
                     self.bands, self.reference, RasterBand("assessment", path),
                 ) as reader:
-                    result = reader.read_window(Window(0, 0, 4, 4))
+                    window = Window(0, 0, 4, 4)
+                    result = reader.read_window(window)
+                    with patch.object(
+                        type(reader), "read_values",
+                        side_effect=rasterio.errors.RasterioIOError("data unavailable"),
+                    ):
+                        area = np.ones((4, 4), dtype=bool)
+                        area[:2, :2] = False
+                        self.assertIsNone(reader.read_window(window, prediction_aoi=area))
+                        if nodata == 255:
+                            area[0, 0] = True
+                            with self.assertRaisesRegex(rasterio.errors.RasterioIOError, "data unavailable"):
+                                reader.read_window(window, prediction_aoi=area)
                 expected = np.zeros((4, 4), dtype=bool)
                 if nodata == 255:
                     expected[:2, :2] = True

@@ -117,7 +117,8 @@ class PreparedRasterReader:
 
     def read_window(
         self, window: Window, *, band_indices: Sequence[int] | None = None,
-    ) -> PreparedRasterWindow:
+        prediction_aoi: np.ndarray | None = None,
+    ) -> PreparedRasterWindow | None:
         """Read named bands and binary masks for one window on the shared grid.
 
         Args:
@@ -126,20 +127,30 @@ class PreparedRasterReader:
                 owns traversal, AOI clipping and cancellation between reads.
             band_indices: Zero-based positions in ``band_names``, in the desired
                 output order. Omit to read every admitted data band.
+            prediction_aoi: Boolean area membership for this window. When
+                supplied, skip data and reference reads if the assessment
+                mask excludes every pixel in the area.
 
         Returns:
             Ordered finite-or-NaN values, boolean masks and the window transform.
+            Return None only when an explicit assessment mask and the supplied
+            prediction area have no pixels in common.
 
         Raises:
             RasterioError: If a source cannot be read.
         """
 
-        values = self.read_values(window, band_indices=band_indices)
-        reference_mask = _read_band_values(*self._reference_band, window) == 1
         assessment_mask = (
             None if self._assessment_band is None
             else _read_band_values(*self._assessment_band, window) == 1
         )
+        if (
+            prediction_aoi is not None and assessment_mask is not None
+            and not (prediction_aoi & assessment_mask).any()
+        ):
+            return None
+        values = self.read_values(window, band_indices=band_indices)
+        reference_mask = _read_band_values(*self._reference_band, window) == 1
         return PreparedRasterWindow(
             values=values,
             reference_mask=reference_mask,
