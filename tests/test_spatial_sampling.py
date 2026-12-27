@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -125,6 +126,37 @@ class SpatialSamplingTest(unittest.TestCase):
             [item.random_priority for item in selected.candidates],
             [0.018284974543618326, 0.2090094834971844],
         )
+
+    def test_interleaved_strata_preserve_pixel_order_for_tied_priorities(self) -> None:
+        """Match the original per-class partition order even at a tied cutoff."""
+        strata: dict[tuple[int, int, int], sampling.SamplingStratumState] = {}
+        priorities = np.full(16, 0.5)
+        with patch.object(np.random, "default_rng") as generator:
+            generator.return_value.random.return_value = priorities
+            increase = sampling.retain_tile_candidates(
+                strata, tile_id="tile", tile_sequence=0, tile_pixel_count=16,
+                eligible_pixel_indices=np.array([1, 2, 4, 5, 7, 8, 10, 13, 15]),
+                sampling_block_columns=np.array([2, -2, 2, 2, -2, 2, 2, -2, 2]),
+                sampling_block_rows=np.array([-3, 4, -3, 3, 4, -3, -3, 4, -3]),
+                reference_site_classes=np.array([1, 0, 0, 1, 0, 1, 1, 0, 0], dtype=np.uint8),
+                random_seed=17, samples_per_class_per_block=2,
+            )
+        self.assertEqual((4, 3), increase)
+        expected = {
+            (-2, 4, 0): [2, 7, 13], (2, -3, 0): [4, 15],
+            (2, -3, 1): [1, 8, 10], (2, 3, 1): [5],
+        }
+        self.assertEqual(list(strata), list(expected))
+        for key, pixels in expected.items():
+            # NumPy chooses which equal priorities cross the cutoff, so use
+            # its partition on each hand-grouped sequence in input order.
+            chosen = np.asarray(pixels)
+            if len(chosen) > 2:
+                chosen = chosen[np.argpartition(priorities[chosen], 1)[:2]]
+            self.assertEqual(len(pixels), strata[key].available_pixel_count)
+            self.assertEqual(
+                sorted(chosen), [item.local_pixel_index for item in strata[key].candidates],
+            )
 
     def test_calculates_without_cache_raster_or_plotting_imports(self) -> None:
         """Select and weight pixels without importing raster or plotting libraries."""
