@@ -14,8 +14,9 @@ import pandas as pd
 from pyproj import Transformer
 import rasterio
 from rasterio import Affine
+from rasterio.windows import Window
 from shapely.affinity import affine_transform
-from shapely.geometry import Polygon, box
+from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.ops import transform
 
 from scripts.analysis_config import RasterCacheGrid, load_analysis_configuration
@@ -24,7 +25,7 @@ from scripts.habitat_training import (
     ReferenceConditionConfiguration, prepare_reference_condition_data,
 )
 from scripts.prepared_rasters import RasterBand, open_prepared_rasters
-from scripts.prepared_sampling import sample_prepared_rasters
+from scripts.prepared_sampling import _sampling_windows, sample_prepared_rasters
 from scripts.raster_cache_utils import (
     AnalysisCacheTiles, CachedRasterTile, select_intersecting_tiles,
 )
@@ -186,6 +187,40 @@ class PreparedSamplingTests(unittest.TestCase):
         np.testing.assert_array_equal(actual["sampling_weight"], np.ones(24))
         np.testing.assert_array_equal(actual["area_weight_m2"], np.full(24, abs(grid.determinant)))
 
+    def test_sampling_tiles_require_positive_area_after_clipping(self) -> None:
+        """Match the overlay rule even for a clipped line or point inside a tile."""
+        grid = Affine(1, 0, 1, 0, -1, -1)
+        path = self.write_raster("edges.tif", np.ones((2, 14, 14)), grid)
+        extent = box(0, 0, 14, 14)
+        contacts = MultiPolygon([
+            box(0, 0, 3, 3), box(4, -2, 5, 0),
+            Polygon([(8, -1), (9, 0), (10, -1)]), box(11, 11, 14, 14),
+        ])
+        with open_prepared_rasters(
+            [RasterBand("response", path)], RasterBand("reference", path, 2),
+        ) as reader:
+            for clipped in (
+                contacts.intersection(extent),
+                extent.difference(box(3, 3, 7, 7)),
+                box(1, 1, 3 + 1e-12, 3),
+                box(4, -2, 5, 0).intersection(extent),
+            ):
+                with self.subTest(area=clipped.wkt):
+                    expected = []
+                    for row in range(4):
+                        for column in range(4):
+                            x, y = column * 4 - 1, row * 4 - 1
+                            if clipped.intersection(box(x, y, x + 4, y + 4)).area > 0:
+                                tile = Window(x, y, 4, 4)
+                                expected.append((
+                                    f"x{column:+07d}_y{-row - 1:+07d}", tile,
+                                    tile.intersection(Window(0, 0, 14, 14)),
+                                ))
+                    actual = _sampling_windows(reader, clipped, 4, (0, 0))
+                    self.assertEqual([
+                        (item.tile_id, item.tile_window, item.read_window) for item in actual
+                    ], expected)
+
     def test_progress_and_cancellation_leave_reader_with_its_caller(self) -> None:
         """Report both passes and allow the caller to cancel between reads."""
         grid = Affine(30, 0, 11, 0, -30, 103)
@@ -236,7 +271,7 @@ class PreparedSamplingTests(unittest.TestCase):
         with open_prepared_rasters(
             [RasterBand("response", path)], RasterBand("reference", path, 2),
         ) as reader:
-            for aoi in (Polygon(), box(1000, 1000, 1100, 1100)):
+            for aoi in (Polygon(), box(1000, 1000, 1100, 1100), box(12, 103, 20, 120)):
                 with self.subTest(aoi=aoi), self.assertRaises(ValueError):
                     sample_prepared_rasters(reader, aoi, **self.settings)
         with open_prepared_rasters(
