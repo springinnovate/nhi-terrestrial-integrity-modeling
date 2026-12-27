@@ -758,6 +758,7 @@ def _fit_validated_responses(
     response_names: tuple[str, ...],
     configuration: IntegrityConfiguration,
     on_fold_complete: Callable[[], None] | None,
+    *, parallel_forest_fit: bool = False,
 ) -> Iterator[tuple[str, ValidatedResponseModel]]:
     """Validate responses one fold at a time, then yield independent final models.
 
@@ -767,6 +768,7 @@ def _fit_validated_responses(
         configuration: Shared spatial folds and response-model settings.
         on_fold_complete: Optional per-response held-out fit notification; an
             exception stops the next solver, including within a shared group.
+        parallel_forest_fit: Allow two threads to build trees within a single fit.
 
     Yields:
         Each final response with its own training rows, predictions and metrics.
@@ -816,6 +818,7 @@ def _fit_validated_responses(
                 spline_knot_count=configuration.spline_knot_count,
                 ridge_alpha=configuration.ridge_alpha,
                 estimator_settings=configuration,
+                parallel_forest_fit=parallel_forest_fit,
             )
             for name, model, fold_predictions in fits:
                 if assessment is None:
@@ -1193,6 +1196,7 @@ def fit_habitat_condition(
     predictor_distance_weights: dict[str, float] | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     local_validation_pixel_size_meters: float | None = None,
+    parallel_forest_fit: bool = False,
 ) -> FittedHabitatCondition:
     """Fit response models and their reference departure distribution from samples.
 
@@ -1224,7 +1228,10 @@ def fit_habitat_condition(
         progress: Optional phase/completed/total callback. Preparation and
             calibration each report 0 then 1. Fitting counts each validation fold
             and final all-reference fit. Exceptions propagate, allowing the caller
-            to cancel between fits; no background work is started.
+            to cancel between fits. Each fit finishes before its callback.
+        parallel_forest_fit: Allow two threads for random forest construction
+            when the caller has allocated two CPUs. Predictions remain serial
+            across trees, including when scoring validation folds.
         local_validation_pixel_size_meters: Longest side of an input raster cell
             in meters. Supply it and the sampled raster row and column to allow
             fewer regional groups or smaller patches when validation fails. None keeps
@@ -1283,6 +1290,7 @@ def fit_habitat_condition(
     by_name: dict[str, ValidatedResponseModel] = {}
     for name, fitted in _fit_validated_responses(
         prepared, fitted_names, fit_configuration, report_completed_fit,
+        parallel_forest_fit=parallel_forest_fit,
     ):
         reference_rmse = fitted.overall_metrics["weighted_rmse"]
         if not np.isfinite(reference_rmse) or reference_rmse <= 0:

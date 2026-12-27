@@ -202,6 +202,7 @@ def fit_responses_on_shared_rows(
     spline_knot_count: int,
     ridge_alpha: float,
     estimator_settings: EstimatorSettings = EstimatorSettings(),
+    parallel_forest_fit: bool = False,
 ) -> Iterator[tuple[str, FittedResponseModel, np.ndarray | None]]:
     """Fit independent weighted regressions sharing one training and validation design.
 
@@ -221,6 +222,8 @@ def fit_responses_on_shared_rows(
         spline_knot_count: Number of knots per continuous predictor.
         ridge_alpha: Regularization of each separate Ridge solver.
         estimator_settings: Regression family and lasso penalty.
+        parallel_forest_fit: Permit two tree construction threads when two
+            CPUs are available. Small fits avoid the scheduling overhead.
 
     Yields:
         A response name, its fitted model and optional held-out predictions.
@@ -283,7 +286,16 @@ def fit_responses_on_shared_rows(
                 shared_ridge = None
         if shared_ridge is None:
             regressor = _make_regressor(estimator_settings, ridge_alpha)
+            # Tree construction is independent. Keep prediction in original tree
+            # order for both the validation rows and every subsequent raster window.
+            if (
+                parallel_forest_fit and isinstance(regressor, RandomForestRegressor)
+                and len(training_table) >= 500
+            ):
+                regressor.n_jobs = 2
             regressor.fit(design_matrix, values, sample_weight=fitting_weights)
+            if isinstance(regressor, RandomForestRegressor):
+                regressor.n_jobs = 1
         if index + 1 == len(response_names):
             # A singleton needs no training matrix while scoring held-out rows.
             del design_matrix
