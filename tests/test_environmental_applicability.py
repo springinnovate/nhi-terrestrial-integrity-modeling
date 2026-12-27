@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 import pandas as pd
+from sklearn.neighbors import KDTree
 
 from scripts.environmental_applicability import (
     EnvironmentalApplicability, ReferenceEnvironments, distance_window,
@@ -12,6 +13,29 @@ from scripts.habitat_training import fit_environmental_applicability
 
 
 class EnvironmentalApplicabilityTests(unittest.TestCase):
+    def test_wide_stack_distances_match_tree_bits_at_rounding_boundaries(self) -> None:
+        """Preserve sequential distances for ties, duplicates and extreme ranges."""
+        rng = np.random.default_rng(120)
+        references = rng.normal(size=(256, 19))
+        queries = rng.normal(size=(513, 19))
+        references[1] = references[0]
+        queries[:2] = references[:2]
+        # The two nearest points differ only in the order of small additions.
+        # A dot product ranking can pick the wrong one by one float64 step.
+        references[2:4] = 2.0**-27
+        references[2, 6] = references[3, 0] = 1.
+        queries[2] = 0.
+        for offset, multiplier in (
+            (0., 1.), (1.e10, 1.), (0., 1.e-157), (0., 1.e154),
+        ):
+            with self.subTest(offset=offset, multiplier=multiplier):
+                weights = np.full(19, multiplier)
+                tree = KDTree((references + offset) * weights)
+                index = ReferenceEnvironments(False, np.zeros(19), np.ones(19), weights, {0.: tree})
+                expected = tree.query((queries + offset) * weights, k=1)[0][:, 0] / np.sqrt(19)
+                actual = index.distances(queries + offset)
+                np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+
     def test_area_weighted_holdout_distance_uses_other_folds_and_their_scales(self):
         rows = pd.DataFrame({
             "rain": [0, 2, 4, 6], "spatial_fold": [1, 1, 2, 2],

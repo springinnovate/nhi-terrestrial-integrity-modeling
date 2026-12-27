@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
 import pandas as pd
+from scipy import linalg
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Lasso, Ridge
@@ -125,6 +126,71 @@ def fit_response_model(
     return model
 
 
+@dataclass(frozen=True)
+class _WeightedRidgeDesign:
+    """Centered predictors and their penalized cross-product for identical training rows.
+
+    Attributes:
+        means: Weighted column means for recovering each model's intercept.
+        root_weights: Square roots of the normalized observation weights.
+        weighted: Centered and weighted training predictors.
+        product: Weighted predictor cross-product with the Ridge penalty applied.
+    """
+
+    means: np.ndarray
+    root_weights: np.ndarray
+    weighted: np.ndarray
+    product: np.ndarray
+
+    @classmethod
+    def prepare(cls, design: np.ndarray, weights: np.ndarray, alpha: float) -> _WeightedRidgeDesign:
+        """Prepare the dense Ridge system shared within one response group.
+
+        Args:
+            design: Dense float64 predictor matrix.
+            weights: Positive area weights in training order.
+            alpha: Common positive Ridge penalty.
+
+        Returns:
+            Predictors and the linear system used for the individual solves.
+        """
+        means = np.average(design, axis=0, weights=weights)
+        root_weights = np.sqrt(weights)
+        weighted = (design - means) * root_weights[:, None]
+        product = weighted.T @ weighted
+        product.flat[::len(means) + 1] += alpha
+        return cls(means, root_weights, weighted, product)
+
+    def fit_response(self, values: np.ndarray, weights: np.ndarray, alpha: float) -> Ridge:
+        """Solve one weighted response with the same operations as dense Ridge.
+
+        Args:
+            values: Single response in training row order.
+            weights: Normalized observation weights used to prepare this system.
+            alpha: Penalty already included in the shared cross-product.
+
+        Returns:
+            An independent fitted estimator for the response.
+
+        Raises:
+            np.linalg.LinAlgError: If the system needs the ordinary Ridge fallback.
+        """
+        mean = np.average(values, axis=0, weights=weights)
+        target = (values - mean) * self.root_weights
+        # A matrix of several right-hand sides changes floating-point reductions.
+        rhs = self.weighted.T @ target[:, None]
+        coefficients = linalg.solve(
+            self.product.copy(), rhs, assume_a="pos", overwrite_a=True,
+        ).ravel()
+        estimator = Ridge(alpha=alpha)
+        estimator.n_features_in_ = len(self.means)
+        estimator.n_iter_ = None
+        estimator.solver_ = "cholesky"
+        estimator.coef_ = coefficients
+        estimator.intercept_ = mean - self.means @ coefficients
+        return estimator
+
+
 def fit_responses_on_shared_rows(
     training_table: pd.DataFrame,
     response_names: tuple[str, ...],
@@ -139,6 +205,10 @@ def fit_responses_on_shared_rows(
     parallel_forest_fit: bool = False,
 ) -> Iterator[tuple[str, FittedResponseModel, np.ndarray | None]]:
     """Fit independent weighted regressions sharing one training and validation design.
+
+    Responses with identical training rows can reuse the weighted predictor
+    cross-product for dense Ridge. Keep separate solves and use the ordinary
+    estimator for single responses, wide designs and singular systems.
 
     Args:
         training_table: Identical ordered reference rows, including positive
@@ -199,25 +269,37 @@ def fit_responses_on_shared_rows(
     represented_areas = training_table["area_weight_m2"].to_numpy(dtype=np.float64)
     fitting_weights = represented_areas * len(training_table) / represented_areas.sum()
     validation_design = None
+    shared_ridge = None
+    if (
+        estimator_settings.family == "ridge" and len(response_names) > 1
+        and design_matrix.dtype == np.float64 and design_matrix.shape[0] >= design_matrix.shape[1]
+        and np.isfinite(ridge_alpha) and ridge_alpha > 0
+    ):
+        shared_ridge = _WeightedRidgeDesign.prepare(design_matrix, fitting_weights, ridge_alpha)
     for index, response_name in enumerate(response_names):
-        regressor = _make_regressor(estimator_settings, ridge_alpha)
-        # Tree construction is independent. Keep prediction in original tree
-        # order for both the validation rows and every subsequent raster window.
-        if (
-            parallel_forest_fit and isinstance(regressor, RandomForestRegressor)
-            and len(training_table) >= 500
-        ):
-            regressor.n_jobs = 2
-        regressor.fit(
-            design_matrix,
-            training_table[response_name].to_numpy(dtype=np.float64),
-            sample_weight=fitting_weights,
-        )
-        if isinstance(regressor, RandomForestRegressor):
-            regressor.n_jobs = 1
+        values = training_table[response_name].to_numpy(dtype=np.float64)
+        if shared_ridge is not None:
+            try:
+                regressor = shared_ridge.fit_response(values, fitting_weights, ridge_alpha)
+            except np.linalg.LinAlgError:
+                # Let Ridge select its own fallback for this and subsequent responses.
+                shared_ridge = None
+        if shared_ridge is None:
+            regressor = _make_regressor(estimator_settings, ridge_alpha)
+            # Tree construction is independent. Keep prediction in original tree
+            # order for both the validation rows and every subsequent raster window.
+            if (
+                parallel_forest_fit and isinstance(regressor, RandomForestRegressor)
+                and len(training_table) >= 500
+            ):
+                regressor.n_jobs = 2
+            regressor.fit(design_matrix, values, sample_weight=fitting_weights)
+            if isinstance(regressor, RandomForestRegressor):
+                regressor.n_jobs = 1
         if index + 1 == len(response_names):
             # A singleton needs no training matrix while scoring held-out rows.
             del design_matrix
+            del shared_ridge
         model: FittedResponseModel = {
             "family": estimator_settings.family,
             "continuous_predictor_names": continuous_predictor_names,
@@ -306,6 +388,97 @@ def _transform_predictors(
     return fitted_model["preprocessor"].transform(imputed_predictor_table)
 
 
+def _index_spline_values(values: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """Index a repeated raw predictor for reuse across fits in one window.
+
+    Args:
+        values: One continuous predictor in pixel order, before imputation.
+
+    Returns:
+        Distinct values and their row indices, or the original values and
+        None when the column has too few repeats to benefit from indexing.
+    """
+    # Sample before sorting a whole band. Keep an index only when it
+    # eliminates at least half the evaluations for this column.
+    if np.unique(values[:1024]).size < 768:
+        distinct, indices = np.unique(values, return_inverse=True)
+        if len(distinct) <= len(values) // 2:
+            return distinct, indices
+    return values, None
+
+
+def _raster_design(
+    model: FittedResponseModel, table: pd.DataFrame,
+    columns: dict[str, tuple[np.ndarray, np.ndarray | None]],
+) -> np.ndarray:
+    """Evaluate fitted splines once per repeated value in a large raster window.
+
+    Args:
+        model: Response group representative with its own knots and imputation.
+        table: Usable pixels in prediction order.
+        columns: Raw values and row indices shared only within this window.
+            Populated on first use, before any fit-specific imputation.
+
+    Returns:
+        The same dense design as the fitted column transformer. Keep the
+        ordinary transform for layouts where a different memory order could
+        change floating-point reductions in the regressor.
+    """
+    names = model["continuous_predictor_names"]
+    category = model["categorical_predictor_name"]
+    if (
+        len(table) < 4096 or category is None or not names
+        or not isinstance(model["regressor"], (Ridge, Lasso))
+        or not all(dtype == np.float64 for dtype in table.dtypes)
+    ):
+        return _transform_predictors(model, table)
+    transformers = model["preprocessor"].named_transformers_
+    splines = transformers["continuous_splines"]
+    encoder = transformers["landform_categories"]
+    if len(encoder.categories_[0]) < 2:
+        return _transform_predictors(model, table)
+
+    # Extrapolation needs the full transformer. Sample the window before
+    # indexing it so a heavily extrapolated fit can skip that cost.
+    probe = table.iloc[::len(table) // 256]
+    beyond = np.zeros(len(probe), dtype=bool)
+    for name, spline in zip(names, splines.bsplines_, strict=True):
+        sample = probe[name].to_numpy()
+        beyond |= (sample < spline.t[spline.k]) | (sample > spline.t[-spline.k - 1])
+    if np.count_nonzero(beyond) > len(probe) // 3:
+        return _transform_predictors(model, table)
+
+    for name in names:
+        if name not in columns:
+            columns[name] = _index_spline_values(table[name].to_numpy())
+    if all(columns[name][1] is None for name in names):
+        return _transform_predictors(model, table)
+
+    # Multiple one-hot columns make the combined float64 design C-contiguous.
+    # Keep the full matrix and the original per-response predict calls.
+    fills = model["imputation_values"]
+    categories = encoder.transform(table[[category]].fillna(fills))
+    width = splines.n_features_out_ // len(names)
+    design = np.empty((len(table), splines.n_features_out_ + categories.shape[1]))
+    design[:, splines.n_features_out_:] = categories
+    outside = np.zeros(len(table), dtype=bool)
+    for i, (name, spline) in enumerate(zip(names, splines.bsplines_, strict=True)):
+        values, indices = columns[name]
+        filled = np.where(np.isnan(values), fills.get(name, np.nan), values)
+        # The fitted transformer omits the final basis column (include_bias=False).
+        # Let it handle linear extrapolation itself for any out-of-knot rows.
+        basis = spline(filled, extrapolate=False)[:, :-1]
+        block = design[:, i * width:(i + 1) * width]
+        block[:] = basis if indices is None else basis[indices]
+        outside |= np.isnan(block[:, 0])
+    # Avoid holding a second full design when many pixels need extrapolation.
+    outside_rows = np.flatnonzero(outside)
+    for start in range(0, len(outside_rows), 4096):
+        rows = outside_rows[start:start + 4096]
+        design[rows] = _transform_predictors(model, table.iloc[rows])
+    return design
+
+
 class RasterResponseModels:
     """Fitted responses grouped for repeated prediction over raster windows.
 
@@ -344,7 +517,7 @@ class RasterResponseModels:
         self._groups = tuple(tuple(offsets) for offsets in groups.values())
 
     def predict_responses(self, predictor_table: pd.DataFrame) -> Iterator[tuple[int, np.ndarray]]:
-        """Yield each band's offset and predictions using one dense matrix at a time.
+        """Predict each band in order within its group of identical transformations.
 
         Args:
             predictor_table: Usable cells from one raster window.
@@ -352,8 +525,9 @@ class RasterResponseModels:
         Yields:
             Original response offset and unrounded predictions in input row order.
         """
+        columns: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
         for offsets in self._groups:
-            design_matrix = _transform_predictors(self._models[offsets[0]], predictor_table)
+            design_matrix = _raster_design(self._models[offsets[0]], predictor_table, columns)
             for offset in offsets:
                 predictions = self._models[offset]["regressor"].predict(design_matrix)
                 yield offset, np.asarray(predictions)
