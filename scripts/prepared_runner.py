@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import math
 from numbers import Integral
@@ -24,7 +24,10 @@ from .habitat_condition import (
     FLOAT_NODATA, FittedResponseModel, RasterResponseModels, RasterWindowPrediction,
     ReferenceDepartureDistribution, inference_status_encoding, predict_raster_window,
 )
-from .habitat_training import FittedHabitatCondition, IntegrityConfiguration, fit_habitat_condition
+from .habitat_training import (
+    DistanceCalibrationData, FittedHabitatCondition, IntegrityConfiguration,
+    fit_environmental_applicability, fit_habitat_condition, validate_distance_weights,
+)
 from .prepared_rasters import PreparedRasterReader, RasterBand, open_prepared_rasters
 from .prepared_sampling import sample_prepared_rasters
 
@@ -37,8 +40,8 @@ class CalibratedHabitatFit:
     names give the canonical predictor order and the response order shared by the
     models, held-out error scales and reference distribution. Each response model
     includes its learned imputation, preprocessing and regression. Treat these
-    objects as read-only. Sample tables, fold predictions, masks and source paths
-    are unnecessary for application.
+    objects as read-only. Only the joint reference predictors, represented areas,
+    folds and raw response errors are retained for distance weight edits.
     """
 
     source_predictor_names: tuple[str, ...]
@@ -49,7 +52,8 @@ class CalibratedHabitatFit:
     reference_rmses: tuple[float, ...]
     reference_distribution: ReferenceDepartureDistribution
     maximum_predictor_missing_fraction: float
-    environmental_applicability: EnvironmentalApplicability | None = None
+    environmental_applicability: EnvironmentalApplicability
+    distance_calibration: DistanceCalibrationData
 
     @classmethod
     def from_fitted(
@@ -58,8 +62,16 @@ class CalibratedHabitatFit:
     ) -> CalibratedHabitatFit:
         """Extract raster prediction state from a completed scientific fit.
 
-        Supply the original missingness cutoff explicitly for an older fit that
-        predates the stored setting. A recorded cutoff must match any supplied value.
+        Args:
+            fitted: Completed response models and joint reference calibration.
+            maximum_predictor_missing_fraction: Original missingness cutoff
+                when the fit has no recorded value.
+
+        Returns:
+            Prediction state and the joint observations used for distance edits.
+
+        Raises:
+            ValueError: If the cutoff is missing, invalid or inconsistent.
         """
         cutoff = fitted.maximum_predictor_missing_fraction
         if cutoff is None:
@@ -83,7 +95,41 @@ class CalibratedHabitatFit:
             reference_distribution=fitted.reference_distribution,
             maximum_predictor_missing_fraction=cutoff,
             environmental_applicability=fitted.environmental_applicability,
+            distance_calibration=fitted.distance_calibration,
         )
+
+    def with_distance_weights(
+        self, predictor_distance_weights: dict[str, float] | None,
+    ) -> CalibratedHabitatFit:
+        """Recalculate environmental distances and validation for a new set of weights.
+
+        Use only when the fitted sources, training settings and scientific
+        revision still match. The caller owns that check and the saved fit.
+
+        Args:
+            predictor_distance_weights: Positive finite multipliers for selected
+                continuous predictors. Omitted predictors revert to one.
+
+        Returns:
+            A calibration sharing the original response models and departure
+            distribution, or this instance if all effective weights are unchanged.
+
+        Raises:
+            ValueError: If any multiplier or predictor name is invalid.
+        """
+        data = self.distance_calibration
+        validate_distance_weights(
+            self.source_predictor_names, data.categorical_predictor_name, predictor_distance_weights,
+        )
+        weights = predictor_distance_weights or {}
+        current = self.environmental_applicability.validation["predictor_distance_weights"]
+        if all(weights.get(name, 1.) == weight for name, weight in current.items()):
+            return self
+        applicability = fit_environmental_applicability(
+            data.reference_rows, self.predictor_names, data.categorical_predictor_name,
+            data.response_errors, weights,
+        )
+        return replace(self, environmental_applicability=applicability)
 
 
 class HabitatConditionMaps(NamedTuple):

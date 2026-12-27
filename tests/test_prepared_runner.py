@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import fields, replace
 from pathlib import Path
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -582,6 +583,56 @@ class PreparedRunnerTests(unittest.TestCase):
                     self.aoi, self.directory / "mismatch", window_size_pixels=5,
                 )
             self.assertFalse((self.directory / "mismatch").exists())
+
+    def test_distance_weight_edits_match_independent_fits(self) -> None:
+        """Reuse joint holdouts and raw errors across weight edits after serialization."""
+        rows, columns = np.indices(self.reference.shape)
+        rain = np.sin(rows + columns / 3)
+        rain[3, 4] = -9999
+        path = self.write_raster("rain.tif", np.stack((rain, np.full_like(rain, -9999))))
+        self.predictors += (RasterBand("rain", path), RasterBand("missing", path, 2))
+        original = self.run_model("original")
+        saved = prepared_runner.CalibratedHabitatFit.from_fitted(original.fitted)
+        calibration = pickle.loads(pickle.dumps(saved))
+        self.assertIs(calibration.with_distance_weights({"missing": 2.}), calibration)
+        previous = calibration
+        for i, weights in enumerate(({"rain": 4.}, {"temperature": 0.5}, None)):
+            fresh = run_habitat_condition(
+                self.predictors, self.responses, self.reference_band, self.aoi,
+                self.directory / f"fresh-{i}", self.configuration,
+                categorical_predictor_name="category", predictor_distance_weights=weights,
+                samples_per_class_per_block=100, random_seed=17, tile_size_pixels=8,
+                window_size_pixels=5, covariance_shrinkage=0.1,
+            )
+            calibration = calibration.with_distance_weights(weights)
+            self.assertIs(calibration.with_distance_weights(weights), calibration)
+            self.assertIs(calibration.response_models, previous.response_models)
+            self.assertIs(calibration.reference_distribution, previous.reference_distribution)
+            got = calibration.environmental_applicability
+            expected = fresh.fitted.environmental_applicability
+            self.assertEqual(got.validation, expected.validation)
+            np.testing.assert_array_equal(got.reference.center, expected.reference.center)
+            np.testing.assert_array_equal(got.reference.scale, expected.reference.scale)
+            output = prepared_runner.apply_habitat_condition(
+                calibration, self.predictors, self.responses, self.reference_band,
+                self.aoi, self.directory / f"reused-{i}", window_size_pixels=5,
+            )
+            self.assert_same_maps(fresh, output)
+            if i == 0:
+                self.assertNotEqual(
+                    got.validation["error_by_distance_quarter"],
+                    previous.environmental_applicability.validation["error_by_distance_quarter"],
+                )
+        self.assertEqual(
+            calibration.environmental_applicability.validation,
+            previous.environmental_applicability.validation,
+        )
+        for weights in (
+            {"rain": 0.}, {"temperature": -1.}, {"rain": np.nan}, {"missing": np.inf},
+            {"category": 1.}, {"unknown": 1.},
+        ):
+            with self.subTest(weights=weights), self.assertRaisesRegex(ValueError, "Distance"):
+                calibration.with_distance_weights(weights)
 
     def test_parallel_windows_match_serial_maps_and_progress(self) -> None:
         """Reopen all five serial/parallel outputs including holes and partial edges."""

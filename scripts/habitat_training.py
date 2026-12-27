@@ -869,6 +869,22 @@ def _fit_validated_responses(
 
 
 @dataclass(frozen=True)
+class DistanceCalibrationData:
+    """Joint reference observations needed to change the distance weights.
+
+    Attributes:
+        reference_rows: Retained predictors, area and actual validation fold
+            for each joint reference pixel, including incomplete environments.
+        response_errors: Held-out raw response errors in the same row order.
+        categorical_predictor_name: Exact-match landform column, if selected.
+    """
+
+    reference_rows: pd.DataFrame
+    response_errors: pd.DataFrame
+    categorical_predictor_name: str | None
+
+
+@dataclass(frozen=True)
 class FittedHabitatCondition:
     """Response models and reference departures fitted from one area sample.
 
@@ -885,6 +901,8 @@ class FittedHabitatCondition:
             responses omitted. Each includes held-out predictions and fit metrics.
         reference_distribution: Area-weighted distribution of complete reference
             departures, with response columns in the same order as ``responses``.
+        environmental_applicability: Nearest-reference index and holdout diagnostics.
+        distance_calibration: Joint observations for recalculating those distances.
         maximum_predictor_missing_fraction: Pixel eligibility cutoff used for this
             fit. Fits created before this setting was recorded have no stored cutoff.
     """
@@ -894,8 +912,31 @@ class FittedHabitatCondition:
     response_coverage: pd.DataFrame
     responses: dict[str, ValidatedResponseModel]
     reference_distribution: habitat_condition.ReferenceDepartureDistribution
+    environmental_applicability: EnvironmentalApplicability
+    distance_calibration: DistanceCalibrationData
     maximum_predictor_missing_fraction: float | None = None
-    environmental_applicability: EnvironmentalApplicability | None = None
+
+
+def validate_distance_weights(
+    predictor_names: tuple[str, ...], categorical_predictor_name: str | None,
+    predictor_distance_weights: dict[str, float] | None,
+) -> None:
+    """Check distance multipliers against the original selection before screening.
+
+    Args:
+        predictor_names: Selected predictors, including any excluded for low coverage.
+        categorical_predictor_name: Exact-match landform column, if selected.
+        predictor_distance_weights: Continuous multipliers, with omitted names set to one.
+
+    Raises:
+        ValueError: If a multiplier is nonpositive, nonfinite or targets a name
+            outside the selected continuous predictors.
+    """
+    for name, weight in (predictor_distance_weights or {}).items():
+        if name not in predictor_names or name == categorical_predictor_name:
+            raise ValueError(f"Distance weights require a selected continuous predictor: {name}.")
+        if not np.isfinite(weight) or weight <= 0:
+            raise ValueError(f"Distance weight for {name} must be positive and finite.")
 
 
 def fit_environmental_applicability(
@@ -1202,11 +1243,7 @@ def fit_habitat_condition(
         numpy.linalg.LinAlgError: If the reference covariance cannot be inverted.
     """
 
-    for name, weight in (predictor_distance_weights or {}).items():
-        if name not in predictor_names or name == categorical_predictor_name:
-            raise ValueError(f"Distance weights require a selected continuous predictor: {name}.")
-        if not np.isfinite(weight) or weight <= 0:
-            raise ValueError(f"Distance weight for {name} must be positive and finite.")
+    validate_distance_weights(predictor_names, categorical_predictor_name, predictor_distance_weights)
     if local_validation_pixel_size_meters is not None and (
         not np.isfinite(local_validation_pixel_size_meters)
         or local_validation_pixel_size_meters <= 0
@@ -1273,11 +1310,18 @@ def fit_habitat_condition(
     predictor_order = habitat_condition.ordered_predictor_names(
         prepared.continuous_predictor_names, categorical_predictor_name,
     )
-    applicability = fit_environmental_applicability(
-        prepared.table.loc[complete_reference], predictor_order, categorical_predictor_name,
+    distance_calibration = DistanceCalibrationData(
+        prepared.table.loc[
+            complete_reference, [*predictor_order, "area_weight_m2", "spatial_fold"]
+        ].reset_index(drop=True),
         pd.DataFrame({
             name: model.observed_minus_expected[complete_reference] for name, model in responses.items()
-        }), predictor_distance_weights,
+        }),
+        categorical_predictor_name,
+    )
+    applicability = fit_environmental_applicability(
+        distance_calibration.reference_rows, predictor_order, categorical_predictor_name,
+        distance_calibration.response_errors, predictor_distance_weights,
     )
     if progress is not None:
         progress("Calibrating reference departures", 1, 1)
@@ -1289,4 +1333,5 @@ def fit_habitat_condition(
         reference_distribution=distribution,
         maximum_predictor_missing_fraction=configuration.maximum_row_missing_fraction,
         environmental_applicability=applicability,
+        distance_calibration=distance_calibration,
     )
