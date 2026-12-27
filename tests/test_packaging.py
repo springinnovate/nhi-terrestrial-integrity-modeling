@@ -93,7 +93,8 @@ class PackagingTests(unittest.TestCase):
                     self.assertEqual(
                         {re.split(r"[<>=!~; ]", requirement)[0]
                          for requirement in metadata.get_all("Requires-Dist", [])},
-                        {"numpy", "pandas", "pyproj", "rasterio", "scikit-learn", "shapely", "earthengine-api", "xgboost"},
+                        {"numpy", "pandas", "pyproj", "rasterio", "scikit-learn", "scipy",
+                         "shapely", "earthengine-api", "xgboost"},
                     )
                     self.assertIn(
                         'xgboost>=2.1.4; extra == "xgboost"',

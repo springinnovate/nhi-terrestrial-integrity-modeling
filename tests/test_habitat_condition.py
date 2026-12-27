@@ -58,6 +58,37 @@ class HabitatConditionTests(unittest.TestCase):
             atol=1e-10,
         )
 
+    def test_shared_ridge_preserves_wide_and_singular_fits(self) -> None:
+        """Keep the estimator's original solver choice when columns are dependent."""
+        for rows, alpha in ((9, 0.5), (64, 1e-300)):
+            with self.subTest(rows=rows, alpha=alpha):
+                x = np.arange(rows, dtype=float)
+                table = pd.DataFrame({
+                    "x": x, "duplicate": x, "first": np.sin(x), "second": np.cos(x),
+                    "area_weight_m2": x % 7 + 1,
+                })
+                settings = dict(
+                    continuous_predictor_names=("x", "duplicate"),
+                    categorical_predictor_name=None,
+                    imputation_values={},
+                    validation_table=table.iloc[:4],
+                    spline_knot_count=5,
+                    ridge_alpha=alpha,
+                )
+                models = habitat_condition.fit_responses_on_shared_rows(
+                    table, ("first", "second"), **settings,
+                )
+                for name, model, predictions in models:
+                    _, single, expected = next(habitat_condition.fit_responses_on_shared_rows(
+                        table, (name,), **settings,
+                    ))
+                    for field in ("coef_", "intercept_"):
+                        np.testing.assert_array_equal(
+                            getattr(model["regressor"], field),
+                            getattr(single["regressor"], field),
+                        )
+                    np.testing.assert_array_equal(predictions, expected)
+
     def test_weighted_distances_match_original_calibration(self) -> None:
         """Preserve covariance shrinkage and the weighted CDF, including ties."""
         distribution = habitat_condition.fit_reference_departure_distribution(

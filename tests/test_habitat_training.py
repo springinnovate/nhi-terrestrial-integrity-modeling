@@ -100,6 +100,7 @@ class HabitatTrainingTest(unittest.TestCase):
     def test_shares_each_fold_only_for_equal_ordered_training_rows(self) -> None:
         """Reuse training and held-out predictors without pooling different response data."""
         from sklearn.compose import ColumnTransformer
+        from sklearn.linear_model import Ridge
 
         sample, configuration = _fitting_sample()
         # The pair has identical training outside the first fold, but different
@@ -135,6 +136,7 @@ class HabitatTrainingTest(unittest.TestCase):
             for name in names
         }
         with (
+            patch.object(Ridge, "fit", autospec=True, side_effect=Ridge.fit) as separate_fits,
             patch.object(
                 ColumnTransformer,
                 "fit_transform",
@@ -199,6 +201,9 @@ class HabitatTrainingTest(unittest.TestCase):
         # First fold: one group. Other folds and all-reference fit: two groups.
         self.assertEqual(fitted_designs.call_count, 1 + 2 * configuration.fold_count)
         self.assertEqual(validation_designs.call_count, 1 + 2 * (configuration.fold_count - 1))
+        # Only the singleton group on later folds and the final fit need
+        # to recompute the full system through Ridge.fit.
+        self.assertEqual(separate_fits.call_count, configuration.fold_count)
 
     def test_fits_named_layers_and_reports_each_completed_fold(self) -> None:
         """Fit usable reference rows while predicting reference and background."""
